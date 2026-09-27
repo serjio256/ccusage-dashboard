@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -61,7 +62,21 @@ LITELLM_KEYS = (
 )
 # Префиксы провайдеров: LiteLLM хранит часть моделей как "zai/glm-4.7".
 # Порядок важен — берём первое совпадение, поэтому сначала точное имя.
-PREFIXES = ("", "anthropic/", "openai/", "chatgpt/", "zai/", "deepseek/")
+# Хвостовые префиксы (moonshot/, xiaomi_mimo/, meta/, openrouter/tencent/) добавлены
+# под модели opencode: в LiteLLM они лежат только под провайдером, а голого имени
+# нет. Дописывать их в конец безопасно — они не перекрывают уже находимые ставки.
+PREFIXES = (
+    "",
+    "anthropic/",
+    "openai/",
+    "chatgpt/",
+    "zai/",
+    "deepseek/",
+    "moonshot/",          # kimi-k3
+    "xiaomi_mimo/",       # mimo-v2.6-pro
+    "meta/",              # muse-spark-1.3-contributor
+    "openrouter/tencent/",  # hy4-preview
+)
 
 # Модели этих семейств подгонять из ccusage нельзя (см. док-строку модуля)
 NO_FIT = ("claude-", "anthropic/")
@@ -177,12 +192,15 @@ def run_ccusage(tool: str, since: str, until: str, extra_args: tuple = ()) -> di
     ccusage <tool> daily --json. Возвращает None, если инструмент недоступен.
 
     Если ccusage не установлен глобально, пробуем bunx — так его обычно и держат.
+
+    Имя резолвим через shutil.which: на Windows npm кладёт в PATH шим ccusage.CMD,
+    а subprocess.run по голому имени его не находит (WinError 2) и молча падает.
     """
-    cmd = ["ccusage", tool, "daily", "--json", "--since", since, "--until", until, *extra_args]
+    cmd = [shutil.which("ccusage") or "ccusage", tool, "daily", "--json", "--since", since, "--until", until, *extra_args]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=600)
     except FileNotFoundError:
-        cmd[0:1] = ["bunx", "ccusage@latest"]
+        cmd[0:1] = [shutil.which("bunx") or "bunx", "ccusage@latest"]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=900)
         except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -212,15 +230,40 @@ def run_ccusage(tool: str, since: str, until: str, extra_args: tuple = ()) -> di
 # --------------------------------------------------------------------------- #
 
 
+# Курс для рублёвых прайсов провайдеров: дашборд считает в долларах, а курс ЦБ
+# плавает, поэтому он зафиксирован — иначе суммы «поедут» от одного пересчёта к
+# другому (84.34 ₽/$ на 26.09.2026).
+RUB_PER_USD = 84.34
+
+
+def _rub(inp: float, out: float, cc: float, cr: float) -> Rates:
+    """Рублёвый прайс провайдера (₽ за 1M токенов) -> ставки в $/токен."""
+    return Rates(
+        tuple(v / RUB_PER_USD / 1e6 for v in (inp, out, cc, cr)),
+        source="fallback:rub",
+    )
+
+
 # Цены для моделей, которых нет в LiteLLM под именами из PREFIXES (или есть,
 # но без ценовых полей). Ключ — каноническое имя (из ALIASES). Значения —
-# $/токен, 4 компонента: (input, output, cache_create, cache_read). Цифры взяты
-# из LiteLLM (cloudflare/@cf/zai-org/glm-5.2: input 1.4e-6, output 4.4e-6,
-# cache_read 2.6e-7) и из прайс-листа OpenAI (gpt-5.3-codex-spark: input 1.75e-6,
-# output 1.4e-5, cache_read 1.75e-7 — та же ставка, что у gpt-5.3-codex).
+# $/токен, 4 компонента: (input, output, cache_create, cache_read).
+#   - gpt-5.3-codex-spark и codex-auto-review — ставка gpt-5.3-codex из прайс-листа
+#     OpenAI; kimi-for-coding — прайс-лист провайдера, cache-write бесплатен;
+#   - glm-5.2 — сниженная цена провайдера, но она сейчас НЕ применяется: LiteLLM
+#     находит zai/glm-5.2 (1.4e-6/4.4e-6/2.6e-7) раньше фоллбэка. Запись оставлена
+#     на случай, если прайс-лист LiteLLM уберут;
+#   - deepseek-v4.1-flash — рублёвый прайс шлюзов routerai/aigw (вход 4.22 ₽,
+#     выход 34 ₽, чтение кэша 0.12 ₽ за 1M, записи кэша в прайсе нет);
+#   - qwen3.8-max/flash — ставки dashscope, но у max в LiteLLM нет цены записи
+#     кэша, а opencode её тарифицирует (проверено на его поле cost).
 FALLBACK = {
-    "glm-5.2": Rates((1.4e-6, 4.4e-6, 0.0, 2.6e-7), source="fallback"),
+    "glm-5.2": Rates((4.9e-7, 1.54e-6, 0.0, 9.1e-8), source="fallback"),
     "gpt-5.3-codex-spark": Rates((1.75e-6, 1.4e-5, 0.0, 1.75e-7), source="fallback"),
+    "codex-auto-review": Rates((1.75e-6, 1.4e-5, 0.0, 1.75e-7), source="fallback"),
+    "kimi-for-coding": Rates((6.562e-7, 3.3e-6, 0.0, 1.8e-7), source="fallback"),
+    "deepseek-v4.1-flash": _rub(4.22, 34.0, 0.0, 0.12),
+    "qwen3.8-max": Rates((2.0e-6, 6.0e-6, 2.5e-6, 2.5e-7), source="fallback"),
+    "qwen3.8-flash": Rates((1.5e-7, 4.7e-7, 2.0e-7, 1.6e-8), source="fallback"),
 }
 
 

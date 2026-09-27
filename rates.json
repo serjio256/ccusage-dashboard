@@ -1,162 +1,42 @@
 {
- "claude-sonnet-5": {
+ "qwen3.8-max": {
   "input": 2e-06,
-  "output": 1e-05,
+  "output": 6e-06,
   "cache_create": 2.5e-06,
-  "cache_read": 2e-07,
-  "cache_create_1h": 4e-06,
-  "source": "litellm"
- },
- "claude-sonnet-4-6": {
-  "input": 3e-06,
-  "output": 1.5e-05,
-  "cache_create": 3.75e-06,
-  "cache_read": 3e-07,
-  "cache_create_1h": 6e-06,
-  "source": "litellm"
- },
- "glm-5.2": {
-  "input": 1.4e-06,
-  "output": 4.4e-06,
-  "cache_create": 0.0,
-  "cache_read": 2.6e-07,
-  "cache_create_1h": 0.0,
+  "cache_read": 2.5e-07,
+  "cache_create_1h": 2.5e-06,
   "source": "fallback"
  },
- "claude-opus-4-8": {
-  "input": 5e-06,
-  "output": 2.5e-05,
-  "cache_create": 6.25e-06,
-  "cache_read": 5e-07,
-  "cache_create_1h": 1e-05,
-  "source": "litellm"
+ "kimi-k2.7-code": {
+  "input": 9.5e-07,
+  "output": 4e-06,
+  "cache_create": 0.0,
+  "cache_read": 1.9e-07,
+  "cache_create_1h": 0.0,
+  "source": "litellm:moonshot/kimi-k2.7-code"
  },
- "claude-fable-5": {
+ "gpt-6-astra": {
   "input": 1e-05,
   "output": 5e-05,
   "cache_create": 1.25e-05,
   "cache_read": 1e-06,
-  "cache_create_1h": 2e-05,
+  "cache_create_1h": 1.25e-05,
   "source": "litellm"
  },
- "glm-4.7": {
-  "input": 6e-07,
-  "output": 2.2e-06,
-  "cache_create": 0.0,
-  "cache_read": 1.1e-07,
-  "cache_create_1h": 0.0,
-  "source": "litellm:zai/glm-4.7"
- },
- "claude-haiku-4-5-20251001": {
-  "input": 1e-06,
-  "output": 5e-06,
-  "cache_create": 1.25e-06,
-  "cache_read": 1e-07,
-  "cache_create_1h": 2e-06,
-  "source": "litellm"
- },
- "glm-5-turbo": {
-  "input": 1.2000000000000669e-06,
-  "output": 4.000000000000246e-06,
-  "cache_create": 0.0,
-  "cache_read": 2.3999999999999675e-07,
-  "cache_create_1h": 0.0,
-  "source": "fitted:0.00%"
- },
- "claude-opus-5": {
-  "input": 5e-06,
-  "output": 2.5e-05,
-  "cache_create": 6.25e-06,
-  "cache_read": 5e-07,
-  "cache_create_1h": 1e-05,
-  "source": "litellm"
- },
- "glm-4.7-flash": {
-  "input": 0.0,
-  "output": 0.0,
-  "cache_create": 0.0,
-  "cache_read": 0.0,
-  "cache_create_1h": 0.0,
-  "source": "litellm:zai/glm-4.7-flash"
- },
- "claude-opus-4-7": {
-  "input": 5e-06,
-  "output": 2.5e-05,
-  "cache_create": 6.25e-06,
-  "cache_read": 5e-07,
-  "cache_create_1h": 1e-05,
-  "source": "litellm"
- },
- "deepseek-v4-flash:0731": {
-  "input": 1.4e-07,
-  "output": 2.8e-07,
-  "cache_create": 0.0,
-  "cache_read": 2.8e-09,
-  "cache_create_1h": 0.0,
-  "source": "litellm"
- },
- "glm-5.2:cloud": {
-  "input": 1.4e-06,
-  "output": 4.4e-06,
-  "cache_create": 0.0,
-  "cache_read": 2.6e-07,
-  "cache_create_1h": 0.0,
+ "qwen3.8-flash": {
+  "input": 1.5e-07,
+  "output": 4.7e-07,
+  "cache_create": 2e-07,
+  "cache_read": 1.6e-08,
+  "cache_create_1h": 2e-07,
   "source": "fallback"
  },
- "gpt-5.6-sol": {
-  "input": 5e-06,
-  "output": 3e-05,
-  "cache_create": 6.25e-06,
-  "cache_read": 5e-07,
-  "cache_create_1h": 6.25e-06,
-  "source": "litellm"
- },
- "gpt-5.5": {
-  "input": 5e-06,
-  "output": 3e-05,
-  "cache_create": 0.0,
-  "cache_read": 5e-07,
-  "cache_create_1h": 0.0,
-  "source": "litellm"
- },
- "gpt-5.6-luna": {
-  "input": 2e-07,
-  "output": 1.2e-06,
-  "cache_create": 2.5e-07,
-  "cache_read": 2e-08,
-  "cache_create_1h": 2.5e-07,
-  "source": "litellm"
- },
- "gpt-5.4": {
-  "input": 2.5e-06,
-  "output": 1.5e-05,
-  "cache_create": 0.0,
-  "cache_read": 2.5e-07,
-  "cache_create_1h": 0.0,
-  "source": "litellm"
- },
- "gpt-5.1-codex-mini": {
-  "input": 2.5e-07,
-  "output": 2e-06,
-  "cache_create": 0.0,
-  "cache_read": 2.5e-08,
-  "cache_create_1h": 0.0,
-  "source": "litellm"
- },
- "gpt-5.2": {
-  "input": 1.75e-06,
-  "output": 1.4e-05,
-  "cache_create": 0.0,
-  "cache_read": 1.75e-07,
-  "cache_create_1h": 0.0,
-  "source": "litellm"
- },
- "gpt-5.1-codex-max": {
-  "input": 1.25e-06,
-  "output": 1e-05,
-  "cache_create": 0.0,
-  "cache_read": 1.25e-07,
-  "cache_create_1h": 0.0,
+ "gpt-6-luna": {
+  "input": 1e-07,
+  "output": 5e-07,
+  "cache_create": 1.25e-07,
+  "cache_read": 1e-08,
+  "cache_create_1h": 1.25e-07,
   "source": "litellm"
  },
  "gpt-5.6-terra": {
@@ -167,44 +47,172 @@
   "cache_create_1h": 2.5e-06,
   "source": "litellm"
  },
+ "kimi-k3": {
+  "input": 3e-06,
+  "output": 1.5e-05,
+  "cache_create": 0.0,
+  "cache_read": 3e-07,
+  "cache_create_1h": 0.0,
+  "source": "litellm:moonshot/kimi-k3"
+ },
+ "claude-opus-5-5": {
+  "input": 4e-06,
+  "output": 2e-05,
+  "cache_create": 5e-06,
+  "cache_read": 2e-07,
+  "cache_create_1h": 8e-06,
+  "source": "litellm"
+ },
+ "kimi-for-coding": {
+  "input": 6.562e-07,
+  "output": 3.3e-06,
+  "cache_create": 0.0,
+  "cache_read": 1.8e-07,
+  "cache_create_1h": 0.0,
+  "source": "fallback"
+ },
  "deepseek-v4-flash": {
-  "input": 1.4e-07,
-  "output": 2.8e-07,
+  "input": 3e-07,
+  "output": 1.2e-06,
   "cache_create": 0.0,
-  "cache_read": 2.8e-09,
+  "cache_read": 6e-09,
   "cache_create_1h": 0.0,
   "source": "litellm"
  },
- "gpt-5.2-codex": {
-  "input": 1.75e-06,
-  "output": 1.4e-05,
+ "glm-5.3": {
+  "input": 1.4e-06,
+  "output": 4.4e-06,
   "cache_create": 0.0,
-  "cache_read": 1.75e-07,
+  "cache_read": 2.6e-07,
+  "cache_create_1h": 0.0,
+  "source": "litellm:zai/glm-5.3"
+ },
+ "hy4-preview": {
+  "input": 8.34e-07,
+  "output": 2.501e-06,
+  "cache_create": 0.0,
+  "cache_read": 4.2e-08,
+  "cache_create_1h": 0.0,
+  "source": "litellm:openrouter/tencent/hy4-preview"
+ },
+ "glm-5.2": {
+  "input": 1.4e-06,
+  "output": 4.4e-06,
+  "cache_create": 0.0,
+  "cache_read": 2.6e-07,
+  "cache_create_1h": 0.0,
+  "source": "litellm:zai/glm-5.2"
+ },
+ "gpt-6-sol": {
+  "input": 2e-06,
+  "output": 1e-05,
+  "cache_create": 2.5e-06,
+  "cache_read": 2e-07,
+  "cache_create_1h": 2.5e-06,
+  "source": "litellm"
+ },
+ "glm-5.3-flash": {
+  "input": 1.5e-07,
+  "output": 5e-07,
+  "cache_create": 0.0,
+  "cache_read": 3e-08,
+  "cache_create_1h": 0.0,
+  "source": "litellm:zai/glm-5.3-flash"
+ },
+ "deepseek-v4-pro": {
+  "input": 1.32e-06,
+  "output": 3.96e-06,
+  "cache_create": 0.0,
+  "cache_read": 4.4e-08,
   "cache_create_1h": 0.0,
   "source": "litellm"
  },
- "gpt-5.3-codex": {
-  "input": 1.75e-06,
-  "output": 1.4e-05,
+ "kimi-k2.6": {
+  "input": 9.5e-07,
+  "output": 4e-06,
   "cache_create": 0.0,
-  "cache_read": 1.75e-07,
+  "cache_read": 1.6e-07,
+  "cache_create_1h": 0.0,
+  "source": "litellm:moonshot/kimi-k2.6"
+ },
+ "muse-spark-1.3-contributor": {
+  "input": 1e-07,
+  "output": 2e-07,
+  "cache_create": 0.0,
+  "cache_read": 2e-09,
+  "cache_create_1h": 0.0,
+  "source": "litellm:meta/muse-spark-1.3-contributor"
+ },
+ "gpt-5.6-luna": {
+  "input": 2e-07,
+  "output": 1.2e-06,
+  "cache_create": 2.5e-07,
+  "cache_read": 2e-08,
+  "cache_create_1h": 2.5e-07,
+  "source": "litellm"
+ },
+ "glm-5": {
+  "input": 1e-06,
+  "output": 3.2e-06,
+  "cache_create": 0.0,
+  "cache_read": 2e-07,
+  "cache_create_1h": 0.0,
+  "source": "litellm:zai/glm-5"
+ },
+ "deepseek-v4.1-flash": {
+  "input": 5.0035570310647375e-08,
+  "output": 4.031301873369694e-07,
+  "cache_create": 0.0,
+  "cache_read": 1.422812425895186e-09,
+  "cache_create_1h": 0.0,
+  "source": "fallback:rub"
+ },
+ "deepseek/deepseek-v4-pro": {
+  "input": 1.32e-06,
+  "output": 3.96e-06,
+  "cache_create": 0.0,
+  "cache_read": 4.4e-08,
   "cache_create_1h": 0.0,
   "source": "litellm"
  },
- "gpt-5.4-mini": {
-  "input": 7.5e-07,
-  "output": 4.5e-06,
+ "mimo-v2.6-pro": {
+  "input": 4.35e-07,
+  "output": 8.7e-07,
   "cache_create": 0.0,
-  "cache_read": 7.5e-08,
+  "cache_read": 3.6e-09,
   "cache_create_1h": 0.0,
-  "source": "litellm"
+  "source": "litellm:xiaomi_mimo/mimo-v2.6-pro"
  },
- "gpt-5.3-codex-spark": {
+ "codex-auto-review": {
   "input": 1.75e-06,
   "output": 1.4e-05,
   "cache_create": 0.0,
   "cache_read": 1.75e-07,
   "cache_create_1h": 0.0,
   "source": "fallback"
+ },
+ "gpt-5.6-sol": {
+  "input": 4e-06,
+  "output": 2e-05,
+  "cache_create": 5e-06,
+  "cache_read": 4e-07,
+  "cache_create_1h": 5e-06,
+  "source": "litellm"
+ },
+ "claude-fable-5-1": {
+  "input": 1e-05,
+  "output": 5e-05,
+  "cache_create": 1.25e-05,
+  "cache_read": 2.5e-07,
+  "cache_create_1h": 2e-05,
+  "source": "litellm"
+ },
+ "glm-5.1": {
+  "input": 1.4e-06,
+  "output": 4.4e-06,
+  "cache_create": 0.0,
+  "cache_read": 2.6e-07,
+  "cache_create_1h": 0.0,
+  "source": "litellm:zai/glm-5.1"
  }
 }

@@ -4,14 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Что это
 
-Почасовой дашборд расхода Claude Code и Codex в долларах (self-contained HTML,
-только stdlib, без зависимостей). Токены — плохой прокси для денег: у разных
+Почасовой дашборд расхода Claude Code, Codex, opencode и Kimi Code в долларах
+(self-contained HTML, только stdlib, без зависимостей; график — inline-SVG,
+Chart.js в шаблоне больше нет). Токены — плохой прокси для денег: у разных
 типов (input/output/cache-write/cache-read) цена различается в десятки раз,
 поэтому дашборд считает именно стоимость, а не объём.
 
 Причина существования — `ccusage` не даёт нужных разрезов (почасовая шкала +
-проект + агент одновременно) и сканирует все логи целиком независимо от
-`--since` (49 с против ~1.3 с у своего парсера).
+проект + агент одновременно), сканирует все логи целиком независимо от
+`--since` (49 с против ~1.3 с у своего парсера) и вообще не знает про opencode
+и Kimi Code.
 
 Нет git-репозитория в проекте — это плоская директория скриптов, не
 инициализированная как репо.
@@ -23,7 +25,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ./report.py --since 20260801 --open          # дашборд за период, открыть в браузере
 
 ./report.py --since 2026-08-01 --until 2026-08-03 --out dash.html
-./report.py --since 20260801 --tool codex    # только один инструмент (--tool можно повторять)
+./report.py --since 20260801 --tool codex    # только один инструмент
+                                             # (claude | codex | opencode | kimi, --tool можно повторять)
 
 ./parse.py --stats                           # сводка в терминал, без HTML
 ./parse.py --since 20260801 --json           # плоские записи в JSON
@@ -42,11 +45,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 рендер). `verify.py` использует `parse` и `pricing` как библиотеки для сверки
 с `ccusage`.
 
-- **`parse.py`** — параллельный парсер (`ProcessPoolExecutor`, до 8 воркеров)
-  логов `~/.claude/projects/**/*.jsonl` и `~/.codex/sessions/**/rollout-*.jsonl`.
-  Каждая запись превращается в `Row` (`NamedTuple`): час, инструмент, модель,
-  агент, проект, 4 типа токенов. `collect()` — главная точка входа как
-  библиотека, возвращает `list[Row]`.
+- **`parse.py`** — параллельный парсер (`ProcessPoolExecutor`, до 8 воркеров).
+  Источники: `~/.claude/projects/**/*.jsonl`, `~/.codex/sessions/**/rollout-*.jsonl`,
+  общая база opencode `~/.local/share/opencode/opencode.db` (SQLite, только чтение)
+  и `~/.kimi-code/sessions/**/agents/*/wire.jsonl`. Каждая запись превращается
+  в `Row` (`NamedTuple`): час, инструмент, модель, агент, проект, 4 типа токенов.
+  `collect()` — главная точка входа как библиотека, возвращает `list[Row]`;
+  инструменты по умолчанию — `parse.DEFAULT_TOOLS` (claude/codex/opencode/kimi).
 
 - **`pricing.py`** — таблица ставок `dict[model] -> Rates`, кэшируется в
   `rates.json`. Источники ставок, в порядке приоритета (см. `NO_FIT`,
@@ -65,8 +70,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - **`report.py`** — строит JSON-payload (`build_payload`, `build_dimension`)
   по четырём измерениям (`DIMENSIONS`: tool/model/agent/project) и вшивает его
-  в `TEMPLATE` (строковый HTML/JS с Chart.js через CDN — единственная внешняя
-  зависимость, и та браузерная, не Python). Серии ограничены `MAX_SERIES` (=
+  в `TEMPLATE` (строковый HTML/JS; график рисуется inline-SVG, внешних
+  зависимостей нет). Серии ограничены `MAX_SERIES` (=
   длина `PALETTE`), остальное схлопывается в «Прочее». **Порядок цветов в
   `PALETTE` менять нельзя** — он подобран для различимости при дальтонизме и
   обеспечивает разделение соседних серий.
@@ -99,10 +104,33 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 9. Worktree-воркеры оркестратора (`<worktrees>/<проект>/<проект>-NN`)
    схлопываются к родительскому проекту **по пути**, не отрезанием суффикса
    `-NN` (иначе ломаются проекты вида `project-3310`).
+10. opencode 1.x и opencode2 (2.x) делят одну базу, но пишут в разные таблицы
+   (`session` + `message` против `session_v2` + `session_message`), и при
+   переходе на 2.x история была **скопирована** (10 636 из 13 833 id сообщений
+   в обеих таблицах) — нужен дедуп по id сообщения, иначе суммы задваиваются.
+11. opencode: `input` **не включает** `cache.read`, а `reasoning` тарифицируется
+   как output. Проверка — сверка с полем `cost`, которое opencode пишет сам для
+   провайдеров с известным прайсом (совпадение до цента).
+12. opencode: внутренние имена (`openspec3:glm-5.3`, `kilocode5:k3`,
+   `aigw:zai/glm-5.2`) сводятся к публичным явной таблицей `parse.OPENCODE_MODELS`;
+   незнакомое имя остаётся как есть и уходит в «без прайсинга».
+13. Kimi Code: расход — записи `usage.record` в
+   `<sessions>/<wd>/<sessionId>/agents/<агент>/wire.jsonl`; проект лежит только
+   в `session_index.jsonl`.
+14. `report.project_name` режет и `/`, и `\` — на Windows пути приходят с
+   обратными слешами, иначе «проектом» становится весь путь.
 
 ## Границы применимости
 
 - Gemini не поддерживается (логи не содержат usage-данных).
+- opencode считается по публичному прайсу моделей: внутренние шлюзы
+  (`kilocode*`, `openspec*`, `aigw`) своей цены не отдают, поэтому имена сводятся
+  к публичным моделям. `deepseek-v4.1-flash` — по рублёвому прайсу провайдера
+  (курс зафиксирован в `pricing.RUB_PER_USD`). Модели без публичной цены
+  (`Atria-Dawn-Preview`, `default`, `*-free`) уходят в «без прайсинга».
+- Kimi Code считается по ставке подписочного тарифа `kimi-for-coding`.
+- `verify.py` сверяет только `claude` и `codex`: `ccusage` про opencode и
+  Kimi Code не знает.
 - Стоимость считается по прайс-листу API, а не «сколько списано с карты» —
   если модель идёт по подписке, дашборд честно показывает её отдельно, а не
   как $0, смешанный с реальными нулями.

@@ -26,7 +26,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from parse import Row, collect, normalize_date
+from parse import DEFAULT_TOOLS, Row, collect, normalize_date
 from pricing import load as load_rates
 from pricing import split_cache_create
 
@@ -61,8 +61,12 @@ def project_name(path: str) -> str:
     схлопывания один проект рассыпается на десятки серий и всё уезжает в «Прочее».
     Родитель берётся из самого пути, а не отрезанием суффикса «-NN»: иначе
     у обычного проекта вроде nokia-3310 отрезало бы часть имени.
+
+    Разделитель — и «/», и «\\»: на Windows логи Claude/Codex и база opencode
+    отдают пути с обратными слешами, и без нормализации «проектом» становился
+    весь путь целиком.
     """
-    parts = [p for p in path.strip("/").split("/") if p]
+    parts = [p for p in path.replace("\\", "/").strip("/").split("/") if p]
     if not parts:
         return "unknown"
     if "worktrees" in parts:
@@ -212,6 +216,8 @@ def build_payload(rows: list[Row], rates: dict) -> dict:
             {m for m, rt in rates.items() if rt.source == "subscription"}
         ),
         "hasCodex": any(r.tool == "codex" for r in rows),
+        "hasOpencode": any(r.tool == "opencode" for r in rows),
+        "hasKimi": any(r.tool == "kimi" for r in rows),
         "dimLabels": {dim: label for dim, (label, _) in DIMENSIONS.items()},
         "palette": PALETTE,
         "otherColor": OTHER_COLOR,
@@ -808,6 +814,12 @@ function tiles(m) {
   if (DATA.hasCodex)
     parts.push('Codex посчитан по обычному тарифу: признака fast-режима в логах нет, ' +
       'в нём цена вдвое выше.');
+  if (DATA.hasOpencode)
+    parts.push('opencode посчитан по публичному прайсу моделей: внутренние шлюзы ' +
+      '(kilocode*, openspec*, aigw) своей цены не отдают, deepseek-v4.1-flash — по ' +
+      'рублёвому прайсу провайдера (курс зафиксирован).');
+  if (DATA.hasKimi)
+    parts.push('Kimi Code посчитан по ставке подписочного тарифа kimi-for-coding.');
   document.getElementById('caveat').textContent = parts.join(' ');
 }
 
@@ -1256,8 +1268,12 @@ function render() {
     ? `«Прочее» объединяет ещё ${d.otherCount} значений измерения «${dimLabel(dim)}».` : '';
 }
 
+// Подпись источников — по фактически собранным инструментам, а не константой:
+// иначе при --tool codex подзаголовок врал бы про Claude и opencode.
+const TOOL_LABEL = { claude: 'Claude Code', codex: 'Codex', opencode: 'opencode', kimi: 'Kimi Code' };
 document.getElementById('subtitle').textContent =
-  `${DATA.dateFrom} — ${DATA.dateTo} · локальное время · источники: Claude Code, Codex`;
+  `${DATA.dateFrom} — ${DATA.dateTo} · локальное время · источники: ` +
+  DATA.raw.tools.map(t => TOOL_LABEL[t] || t).join(', ');
 controls(); renderFilterGroups(); render();
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
 
@@ -1282,7 +1298,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Почасовой дашборд расхода токенов")
     ap.add_argument("--since", help="дата начала, YYYY-MM-DD или YYYYMMDD")
     ap.add_argument("--until", help="дата конца, включительно")
-    ap.add_argument("--tool", choices=["claude", "codex"], action="append")
+    ap.add_argument("--tool", choices=list(DEFAULT_TOOLS), action="append")
     ap.add_argument("--out", default="dashboard.html", help="куда сохранить HTML")
     ap.add_argument("--open", action="store_true", help="открыть в браузере")
     args = ap.parse_args()
@@ -1290,7 +1306,7 @@ def main() -> None:
     rows = collect(
         since=normalize_date(args.since),
         until=normalize_date(args.until),
-        tools=args.tool or ("claude", "codex"),
+        tools=args.tool or DEFAULT_TOOLS,
     )
     if not rows:
         print("За указанный период записей не найдено — дашборд не создан.")
