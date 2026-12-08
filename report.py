@@ -28,8 +28,9 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from parse import HOME, TOOLS, ZCODE_ERRORS, Row, collect, normalize_date, zcode_databases
+from parse import DEFAULT_TOOLS, HOME, Row, collect, normalize_date, zcode_databases
 from pricing import load as load_rates
+from pricing import rate_for
 from pricing import split_cache_create
 
 # Порядок компонентов расхода — единственный источник истины для build_raw
@@ -52,6 +53,7 @@ PALETTE = [
     ("#008300", "#008300"),  # green
     ("#4a3aa7", "#9085e9"),  # violet
     ("#e34948", "#e66767"),  # red
+    ("#0d7a8a", "#0f93a6"),  # teal — девятый, добавлен вместе с Antigravity
 ]
 OTHER_COLOR = ("#898781", "#898781")  # muted — «Прочее» намеренно неяркое
 
@@ -63,8 +65,12 @@ def project_name(path: str) -> str:
     схлопывания один проект рассыпается на десятки серий и всё уезжает в «Прочее».
     Родитель берётся из самого пути, а не отрезанием суффикса «-NN»: иначе
     у обычного проекта вроде nokia-3310 отрезало бы часть имени.
+
+    Разделитель — и «/», и «\\»: на Windows логи Claude/Codex и база opencode
+    отдают пути с обратными слешами, и без нормализации «проектом» становился
+    весь путь целиком.
     """
-    parts = [p for p in path.strip("/").split("/") if p]
+    parts = [p for p in path.replace("\\", "/").strip("/").split("/") if p]
     if not parts:
         return "unknown"
     if "worktrees" in parts:
@@ -74,39 +80,34 @@ def project_name(path: str) -> str:
     return parts[-1]
 
 
-# Как инструменты называются в подзаголовке — в логах они лежат под короткими id.
-TOOL_TITLES = {"claude": "Claude Code", "codex": "Codex", "zcode": "ZCode"}
-
-# Подписи: «Агент» — это CLI целиком (claude/codex/zcode), «Инструмент» — роль
-# внутри него (main/sidechain/сабагенты). Ключи dim остаются техническими:
-# r.tool и r.agent менять нельзя, они приходят из parse.Row.
 DIMENSIONS = {
-    "tool": ("Агент", lambda r: r.tool),
+    "tool": ("Инструмент", lambda r: r.tool),
     "model": ("Модель", lambda r: r.model),
     "provider": ("Провайдер", lambda r: r.provider),
-    "agent": ("Инструмент", lambda r: r.agent),
+    "agent": ("Агент", lambda r: r.agent),
     "project": ("Проект", lambda r: project_name(r.project)),
 }
 
 
 def _codex_provider_names(path: Path) -> dict[str, str]:
-    """Минимально читает имена model_providers из TOML без зависимости от tomllib.
+    """Читает имена model_providers из TOML без зависимости от tomllib.
 
-    Проект поддерживает Python 3.9, где tomllib ещё нет. Нам нужны только заголовок
-    секции и строковое поле name; ключи, URL и прочие настройки не читаются.
+    Проект поддерживает Python 3.9, где tomllib ещё нет. Нужны только заголовок
+    секции и строковое поле name; ключи, URL и прочие настройки не читаются —
+    так секреты и адреса не попадают в payload и в HTML.
     """
     try:
         lines = path.read_text(errors="ignore").splitlines()
     except OSError:
         return {}
-    section_re = re.compile(r'^\s*\[model_providers\.(.+)]\s*$')
-    name_re = re.compile(r'^\s*name\s*=\s*(.+?)\s*$')
+    section_re = re.compile(r"^\s*\[model_providers\.(.+)]\s*$")
+    name_re = re.compile(r"^\s*name\s*=\s*(.+?)\s*$")
     current = None
     out: dict[str, str] = {}
     for line in lines:
-        match = section_re.match(line)
         if line.lstrip().startswith("["):
-            current = match.group(1).strip().strip('"\'') if match else None
+            match = section_re.match(line)
+            current = match.group(1).strip().strip("\"'") if match else None
             continue
         if current and (match := name_re.match(line)):
             try:
@@ -149,10 +150,10 @@ def hour_range(first: str, last: str) -> list[str]:
 
 def build_raw(rows: list[Row], hours: list[str], components_of) -> dict:
     """
-    Разреженная агрегация по (час, инструмент, модель, провайдер, агент, проект) —
+    Разреженная агрегация по (час, инструмент, модель, агент, проект) —
     сырьё для клиентской фасетной фильтрации по чекбоксам.
 
-    Схлопывание по этим шести ключам (не по строкам исходных Row) даёт на
+    Схлопывание по этим пяти ключам (не по строкам исходных Row) даёт на
     порядки меньше записей — дальше группировку по любому одному измерению
     (с учётом фильтров по остальным) делает JS, а не Python: иначе на клиенте
     нет данных для пересчёта при комбинированном фильтре вида
@@ -166,10 +167,7 @@ def build_raw(rows: list[Row], hours: list[str], components_of) -> dict:
     """
     dim_values = {dim: sorted({key(r) for r in rows}) for dim, (_, key) in DIMENSIONS.items()}
     dim_idx = {dim: {v: i for i, v in enumerate(vs)} for dim, vs in dim_values.items()}
-    tools, models, providers, agents, projects = (
-        dim_values["tool"], dim_values["model"], dim_values["provider"],
-        dim_values["agent"], dim_values["project"]
-    )
+    dim_order = list(DIMENSIONS)
     # Сессии не входят в DIMENSIONS (это не измерение-фильтр), но нужны в ключе
     # агрегации и как параллельный массив sessionIdx: иначе на клиенте нельзя
     # считать уникальные сессии в час. Ключ — пара (tool, session): имя каталога
@@ -177,9 +175,9 @@ def build_raw(rows: list[Row], hours: list[str], components_of) -> dict:
     session_idx = {s: i for i, s in enumerate(sorted({(r.tool, r.session) for r in rows}))}
     hour_idx = {h: i for i, h in enumerate(hours)}
 
-    # cell = [(5 токен-компонентов), (5 денежных компонентов), число Row] — единый источник
-    # порядка компонентов с Rates.cost_components/components_of (in, out, cc5m,
-    # cc1h, cr), без отдельного магического смещения по индексам.
+    # cell = [(5 токен-компонентов), (5 денежных компонентов), число Row] —
+    # единый источник порядка компонентов с Rates.cost_components/components_of
+    # (in, out, cc5m, cc1h, cr), без отдельного магического смещения по индексам.
     cells: dict[tuple, list] = {}
     for r in rows:
         key = (
@@ -200,36 +198,27 @@ def build_raw(rows: list[Row], hours: list[str], components_of) -> dict:
 
     # Параллельные плоские массивы вместо списка кортежей на запись — компактнее
     # в JSON и тривиально разбираются в JS.
-    h_a, s_a, t_a, m_a, pv_a, a_a, p_a = [], [], [], [], [], [], []
+    h_a, s_a = [], []
+    dim_arrs = {dim: [] for dim in dim_order}
     record_counts = []
     tok_arrs = {k: [] for k in COMPONENT_KEYS}
     cost_arrs = {k: [] for k in COMPONENT_KEYS}
-    for (h, s, t, m, pv, a, p), (tok_comp, cost_comp, count) in cells.items():
+    for key, (tok_comp, cost_comp, count) in cells.items():
+        h, s, *dim_cells = key
         h_a.append(h)
         s_a.append(s)
-        t_a.append(t)
-        m_a.append(m)
-        pv_a.append(pv)
-        a_a.append(a)
-        p_a.append(p)
+        for dim, value in zip(dim_order, dim_cells):
+            dim_arrs[dim].append(value)
         record_counts.append(count)
         for k, tok_v, cost_v in zip(COMPONENT_KEYS, tok_comp, cost_comp):
             tok_arrs[k].append(tok_v)
             cost_arrs[k].append(round(cost_v, 6))
 
     return {
-        "tools": tools,
-        "models": models,
-        "providers": providers,
-        "agents": agents,
-        "projects": projects,
+        **{f"{dim}s": dim_values[dim] for dim in dim_order},
         "hourIdx": h_a,
         "sessionIdx": s_a,
-        "toolIdx": t_a,
-        "modelIdx": m_a,
-        "providerIdx": pv_a,
-        "agentIdx": a_a,
-        "projectIdx": p_a,
+        **{f"{dim}Idx": dim_arrs[dim] for dim in dim_order},
         "recordCounts": record_counts,
         **tok_arrs,
         **{cost_key(k): v for k, v in cost_arrs.items()},
@@ -240,11 +229,6 @@ def build_payload(rows: list[Row], rates: dict) -> dict:
     hours_present = sorted({r.hour for r in rows})
     hours = hour_range(hours_present[0], hours_present[-1])
 
-    # Резолв имени в ставку стоит на порядок дороже словарного доступа (регистр,
-    # алиасы), а моделей — десятки на сотни тысяч записей. Разрешаем каждую один
-    # раз: дальше и горячий путь, и сводки читают готовый словарь.
-    resolved = {m: rates.get(m) for m in {r.model for r in rows}}
-
     def components_of(r: Row) -> tuple[tuple[int, ...], tuple[float, ...]]:
         """Токен- и денежные компоненты записи (in, out, cc5m, cc1h, cr) —
         split_cache_create делит cache_create на 5m/1h один раз, дальше токены
@@ -252,7 +236,10 @@ def build_payload(rows: list[Row], rates: dict) -> dict:
         split_cache_create). Без ставки — токены настоящие, деньги нули."""
         cc5m, cc1h = split_cache_create(r.cache_create, r.cache_create_1h)
         tok_comp = (r.input, r.output, cc5m, cc1h, r.cache_read)
-        rate = resolved[r.model]
+        # ставка на ЗАПИСЬ, а не на модель: у Qwen она ступенчатая (см.
+        # pricing.QWEN_TARIFFS), поэтому вход для лестницы — весь prompt записи,
+        # то есть input + попадания в кэш
+        rate = rate_for(r.model, r.input + r.cache_read, rates)
         cost_comp = (
             rate.cost_components(r.input, r.output, r.cache_create, r.cache_read, r.cache_create_1h)
             if rate is not None else (0.0, 0.0, 0.0, 0.0, 0.0)
@@ -263,10 +250,8 @@ def build_payload(rows: list[Row], rates: dict) -> dict:
     # чтобы «$0» нельзя было спутать с «цена неизвестна». Это caveat про весь
     # период целиком, поэтому НЕ пересчитывается на клиенте при фильтрах.
     unpriced_models: dict[str, int] = defaultdict(int)
-    tools_present: set[str] = set()
     for r in rows:
-        tools_present.add(r.tool)
-        if resolved[r.model] is None:
+        if r.model not in rates:
             unpriced_models[r.model] += r.total
 
     return {
@@ -278,26 +263,23 @@ def build_payload(rows: list[Row], rates: dict) -> dict:
             "tokens": sum(unpriced_models.values()),
             "models": sorted(unpriced_models, key=lambda m: -unpriced_models[m])[:5],
         },
-        # Снимок ZCODE_ERRORS на момент collect(), а не build_payload() — сбои
-        # SQLite иначе долетали бы только до stderr парсера и терялись из вида,
-        # если отчёт открывают в браузере, а не читают консоль (находка Codex,
-        # cycle-review раунд 3).
-        "zcodeErrors": list(ZCODE_ERRORS),
         "subscription": sorted(
-            m for m, rt in resolved.items() if rt is not None and rt.source == "subscription"
+            {m for m, rt in rates.items() if rt.source == "subscription"}
         ),
-        "hasCodex": "codex" in tools_present,
-        # Подзаголовок перечисляет только те источники, что реально попали в выборку
-        # (--tool и период могут оставить один), поэтому список строится по данным.
-        "sources": [TOOL_TITLES.get(t, t) for t in TOOLS if t in tools_present],
+        "hasCodex": any(r.tool == "codex" for r in rows),
+        "hasOpencode": any(r.tool == "opencode" for r in rows),
+        "hasKimi": any(r.tool == "kimi" for r in rows),
+        "hasDevin": any(r.tool == "devin" for r in rows),
+        "hasZcode": any(r.tool == "zcode" for r in rows),
+        "hasDsh": any(r.tool == "dsh" for r in rows),
+        "hasQwen": any(r.tool == "qwen" for r in rows),
+        "hasAntigravity": any(r.tool == "antigravity" for r in rows),
         "dimLabels": {dim: label for dim, (label, _) in DIMENSIONS.items()},
         "providerLabels": provider_labels(rows),
         "palette": PALETTE,
         "otherColor": OTHER_COLOR,
         # Ставки по компонентам для показа в таблице (Rates.as_dict — те же поля).
-        # Ключи — имена моделей ровно как в логах: JS ищет их точным совпадением,
-        # а регистр в логах и в прайсе расходится (ZCode пишет «GLM-5.2»).
-        "rates": {m: rt.as_dict() for m, rt in resolved.items() if rt is not None},
+        "rates": {m: rt.as_dict() for m, rt in rates.items()},
         "componentPalette": PALETTE[:5],
         "raw": build_raw(rows, hours, components_of),
     }
@@ -348,14 +330,11 @@ TEMPLATE = """<!doctype html>
   .tile-label { color: var(--muted); font-size: 12px; margin-bottom: 3px; }
   .tile-value { font-size: 26px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
   .tile-note { color: var(--muted); font-size: 12px; margin-top: 2px; }
-  .controls {
-    display: flex; flex-wrap: wrap; gap: 10px 12px;
-    align-items: center; margin-bottom: 18px;
-  }
-  .control-group {
-    display: flex; align-items: center; gap: 6px;
-    flex: 0 0 auto; white-space: nowrap;
-  }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center; margin-bottom: 18px; }
+  /* Семейство кнопок — одна группа: подпись + ряд кнопок держатся вместе и не
+     разъезжаются при переносе строк (иначе «Грануляция:» отрывается от своих
+     кнопок и читается как подпись к соседней группе). */
+  .control-group { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; white-space: nowrap; }
   .control-label { color: var(--muted); font-size: 12px; flex: none; }
   .control-buttons { display: flex; align-items: center; gap: 6px; }
   .controls button { padding-inline: 8px; }
@@ -365,6 +344,8 @@ TEMPLATE = """<!doctype html>
     border: 1px solid var(--axis); border-radius: 999px;
   }
   button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  /* У «Разбивки» кнопок больше всех (шесть), поэтому она первая уходит на свою
+     строку целиком, а не переносится по одной кнопке. */
   @media (max-width: 900px) {
     .control-group--dimension {
       flex: 1 1 100%; min-width: 0; align-items: flex-start; white-space: normal;
@@ -379,7 +360,7 @@ TEMPLATE = """<!doctype html>
   .legend li { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-2); }
   .swatch { width: 11px; height: 11px; border-radius: 3px; flex: none; }
   .chart-wrap { overflow-x: auto; }
-  #chart { margin-inline: auto; }
+  #chart { margin-inline: auto; }   /* компактный график (мало бакетов) центрируется */
   svg { display: block; }
   .tick { fill: var(--muted); font-size: 11px; }
   .gridline { stroke: var(--grid); stroke-width: 1; }
@@ -431,6 +412,7 @@ TEMPLATE = """<!doctype html>
     font: inherit; font-size: 12px; padding: 5px 8px;
     background: var(--plane); color: var(--ink); border: 1px solid var(--grid); border-radius: 6px;
   }
+  .filter-period button { padding-inline: 10px; }
   .filter-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
   .filter-group { border: 1px solid var(--grid); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; min-width: 0; }
   .filter-group-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
@@ -472,6 +454,12 @@ TEMPLATE = """<!doctype html>
     <span>Период</span>
     <label>с <input type="date" id="dateFrom"></label>
     <label>по <input type="date" id="dateTo"></label>
+    <span id="periodQuick">
+      <button type="button" data-act="today">Сегодня</button>
+      <button type="button" data-act="7">7 дней</button>
+      <button type="button" data-act="30">30 дней</button>
+      <button type="button" data-act="all">Весь</button>
+    </span>
   </div>
   <div class="filter-groups" id="filterGroups"></div>
 </div>
@@ -666,19 +654,18 @@ function sessionsPerBucket(bucketSize, offset, ctx) {
   return sets.map(s => s.size);
 }
 
-let dim = 'tool';                        // tool | model | provider | agent | project | components
+let dim = 'tool';                        // tool | model | agent | project | components
 let unit = 'cost';                       // cost | tokens
 let bucketSizeMode = 'auto';             // 'auto' | 'hour' | 'day' | 'week' — ключ кнопки грануляции, как dim/unit
 let avgMode = 'hour';                    // 'hour' | 'session' — знаменатель линии среднего на графике
-let dateFrom = DATA.dateFrom, dateTo = DATA.dateTo;
 const FILTER_DIMS = ['tool', 'model', 'provider', 'agent', 'project'];
-const filters = {
-  tool: new Set(), model: new Set(), provider: new Set(), agent: new Set(),
-  project: new Set(), components: new Set(),
-};
+const filters = { tool: new Set(), model: new Set(), provider: new Set(), agent: new Set(), project: new Set(), components: new Set() };
+let dateFrom = DATA.dateFrom, dateTo = DATA.dateTo;
 
 // Активный диапазон — полуинтервал абсолютных индексов [start, end) и его
 // локальная почасовая сетка. Сравнение строк корректно для ISO YYYY-MM-DD.
+// Все метрики/график/топ-N считаются по ctx.hours, индексы ячеек смещаются на
+// ctx.start — так «сколько я потратил сегодня» становится вопросом к UI.
 function rangeContext() {
   let start = 0, end = DATA.hours.length;
   while (start < end && DATA.hours[start].slice(0, 10) < dateFrom) start++;
@@ -712,7 +699,6 @@ const compColorAt = i => {
 // Цвет серии: для измерения «Компоненты» — палитра компонентов, иначе — серийная.
 const seriesColorAt = i => dim === 'components' ? compColorAt(i) : colorAt(i);
 const dimLabel = d => DATA.dimLabels[d] || COMP_DIM_LABEL;
-const valueLabel = (d, value) => d === 'provider' ? (DATA.providerLabels[value] || value) : value;
 
 const isCost = () => unit === 'cost';
 // Компактная форма для осей и плиток, точная — для таблицы и тултипа
@@ -724,7 +710,7 @@ const money2 = v => '$' + v.toFixed(2).replace('.', ',');
 const exact = v => isCost() ? money2(v) : fmtInt(Math.round(v));
 
 // Индексы агрегированных ячеек DATA.raw, прошедшие фильтр: AND между
-// измерениями (tool И model И provider И agent И project), OR внутри одного измерения
+// измерениями (tool И model И agent И project), OR внутри одного измерения
 // (любой отмеченный чекбокс подходит); пустой набор чекбоксов = не ограничивает.
 function filteredIndexes(ctx) {
   const r = DATA.raw, n = r.hourIdx.length, out = [];
@@ -763,8 +749,11 @@ const cellTok = (i, comps) => comps === ALL_COMPS
   : comps.reduce((s, k) => s + DATA.raw[COMP_KEYS[k]][i], 0);
 
 // Группировка отфильтрованных ячеек по ОДНОМУ измерению (dim) — топ-8 серий
-// по стоимости + «Прочее», та же форма, что раньше строил Python build_dimension.
-// Для dim === 'components' серии — это 5 компонентов расхода (без «Прочее»).
+// по текущей единице (см. ниже) + «Прочее», та же форма, что раньше строил
+// Python build_dimension. Для dim === 'components' серии — это 5 компонентов
+// расхода (без «Прочее»). Ранжирование и сетки — в границах ctx (активного
+// периода), поэтому топ-N пересобирается при смене периода: свежая модель,
+// дорогая только сегодня, не прячется в «Прочее» за ветераном всего диапазона.
 function aggregateByDim(idxs, groupDim, ctx) {
   const r = DATA.raw;
   const H = ctx.hours.length;
@@ -804,12 +793,22 @@ function aggregateByDim(idxs, groupDim, ctx) {
     costTotals.set(name, (costTotals.get(name) || 0) + costs[j]);
     tokTotals.set(name, (tokTotals.get(name) || 0) + toks[j]);
   });
+  // Top-N отбирается по ТЕКУЩЕЙ единице (unit): в виде «токены» — по объёму,
+  // в виде «деньги» — по стоимости; вторая величина лишь разрешает ничьи.
+  // Раньше всегда ранжировали по деньгам, поэтому дешёвые, но огромные по
+  // токенам модели (deepseek) уходили в «Прочее» даже в token-виде.
+  const primary = unit === 'tokens' ? tokTotals : costTotals;
+  const secondary = unit === 'tokens' ? costTotals : tokTotals;
   const ordered = [...tokTotals.keys()].sort((a, b) =>
-    (costTotals.get(b) - costTotals.get(a)) || (tokTotals.get(b) - tokTotals.get(a)));
+    (primary.get(b) - primary.get(a)) || (secondary.get(b) - secondary.get(a)));
   const MAX_SERIES = DATA.palette.length;
   const top = ordered.slice(0, MAX_SERIES);
   const hasOther = ordered.length > MAX_SERIES;
-  const outNames = hasOther ? [...top, 'Прочее'] : top;
+  // Провайдер приходит техническим id (openai, builtin:zai-coding-plan) — в
+  // подписях серий показываем человеческое имя из providerLabels, а в фильтрах
+  // значение-идентификатор остаётся тем же, поэтому подпись маппится только на вывод.
+  const seriesLabel = n => groupDim === 'provider' ? (DATA.providerLabels[n] || n) : n;
+  const outNames = (hasOther ? [...top, 'Прочее'] : top).map(seriesLabel);
   const index = new Map(top.map((n, i) => [n, i]));
   const otherI = hasOther ? top.length : null;
 
@@ -900,6 +899,8 @@ function computeMetrics(idxs, ctx) {
   return { byHour, metrics, activeHours: activeIdx.length, calendarHours: H,
     totalSessions, totalSessionHours,
     sessionsPerHour: sessInHour.map(s => s.size),
+    // «записей» — число исходных Row, а не ячеек: ячейки схлопнуты по
+    // (час, сессия, 4 измерения), и при фильтре по времени их доля плывёт.
     records: idxs.reduce((s, i) => s + r.recordCounts[i], 0) };
 }
 
@@ -938,9 +939,31 @@ function tiles(m) {
   if (DATA.hasCodex)
     parts.push('Codex посчитан по обычному тарифу: признака fast-режима в логах нет, ' +
       'в нём цена вдвое выше.');
-  if (DATA.zcodeErrors.length)
-    parts.push('⚠ Данные ZCode неполны: ' + DATA.zcodeErrors.length +
-      ' ошибка(и) чтения базы — см. вывод сборки в консоли.');
+  if (DATA.hasOpencode)
+    parts.push('opencode посчитан по публичному прайсу моделей: внутренние шлюзы ' +
+      '(kilocode*, openspec*, aigw) своей цены не отдают, deepseek-v4.1-flash — по ' +
+      'рублёвому прайсу провайдера (курс зафиксирован).');
+  if (DATA.hasKimi)
+    parts.push('Kimi Code посчитан по ставке подписочного тарифа kimi-for-coding.');
+  if (DATA.hasDevin)
+    parts.push('Devin CLI отдаёт статистику кумулятивно на сессию и не сообщает ' +
+      'cache-write: расход сессии отнесён к часу её последней активности, запись ' +
+      'кэша считается нулевой.');
+  if (DATA.hasZcode)
+    parts.push('ZCode ходит через подписку zai-coding-plan: его расход посчитан по ' +
+      'прайсу модели, а не по списанию с карты.');
+  if (DATA.hasDsh)
+    parts.push('DeepSeek Harness учтён по одному сообщению модели: cache-write у ' +
+      'DeepSeek нет (считается нулём), субагенты идут отдельными сессиями.');
+  if (DATA.hasQwen)
+    parts.push('Qwen Code идёт по подписке (Bailian Coding Plan), но посчитан по ' +
+      'прайсу Model Studio в юанях (курс зафиксирован) — это оценка «сколько ' +
+      'стоил бы API», а не списание; попадание в кэш — 10% входной цены.');
+  if (DATA.hasAntigravity)
+    parts.push('Antigravity — предпросмотр с лимитами, а не API-биллинг: расход ' +
+      'посчитан по публичному прайсу Gemini 4, то есть это оценка «сколько стоил ' +
+      'бы API». Шаг компакции беседы отнесён к модели каскада, cache-write ' +
+      'Antigravity не сообщает (нуль).');
   document.getElementById('caveat').textContent = parts.join(' ');
 }
 
@@ -1010,12 +1033,11 @@ function renderFilterGroups() {
   // опции задаём явно: чекбокс = компонент, ячейка проходит, если он в ней ненулевой.
   const compGroup = renderFilterGroup('components', COMP_DIM_LABEL, COMP_KEYS, COMP_LABELS);
 
+  const dimLabelOf = k => v => k === 'provider' ? (DATA.providerLabels[v] || v) : v;
   document.getElementById('filterGroups').innerHTML =
-    FILTER_DIMS.map(k => {
-      const opts = DATA.raw[k + 's'];
-      const labels = opts.map(v => valueLabel(k, v));
-      return renderFilterGroup(k, DATA.dimLabels[k], opts, labels);
-    }).join('') + compGroup;
+    FILTER_DIMS.map(k =>
+      renderFilterGroup(k, DATA.dimLabels[k], DATA.raw[k + 's'], DATA.raw[k + 's'].map(dimLabelOf(k)))
+    ).join('') + compGroup;
 
   const groups = document.getElementById('filterGroups');
   groups.addEventListener('change', e => {
@@ -1056,10 +1078,48 @@ function renderFilterGroups() {
   };
 }
 
+// Период: два поля даты + быстрые чипы. Границы клампятся к диапазону данных;
+// «с»/«по» включительно (полуинтервал индексов часов строит rangeContext).
+const localIso = d => d.getFullYear() + '-' +
+  String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+
+// Какой чип сейчас соответствует диапазону (для подсветки): совпадение точное,
+// любое ручное поле date гасит подсветку.
+function quickMatch() {
+  if (dateFrom === DATA.dateFrom && dateTo === DATA.dateTo) return 'all';
+  const last = DATA.dateTo;
+  if (dateFrom === last && dateTo === last) return 'today';
+  for (const n of [7, 30]) {
+    const d = new Date(last + 'T00:00:00');
+    d.setDate(d.getDate() - (n - 1));
+    let iso = localIso(d);
+    if (iso < DATA.dateFrom) iso = DATA.dateFrom;
+    if (dateFrom === iso && dateTo === last) return String(n);
+  }
+  return '';
+}
+
 function syncDateInputs() {
   const from = document.getElementById('dateFrom'), to = document.getElementById('dateTo');
   from.min = DATA.dateFrom; from.max = dateTo; from.value = dateFrom;
   to.min = dateFrom; to.max = DATA.dateTo; to.value = dateTo;
+  const q = quickMatch();
+  document.querySelectorAll('#periodQuick button').forEach(b =>
+    b.setAttribute('aria-pressed', String(b.dataset.act === q)));
+}
+
+function setQuick(k) {
+  if (k === 'all') { dateFrom = DATA.dateFrom; dateTo = DATA.dateTo; }
+  else if (k === 'today') { dateFrom = DATA.dateTo; dateTo = DATA.dateTo; }
+  else {
+    const d = new Date(DATA.dateTo + 'T00:00:00');
+    d.setDate(d.getDate() - (+k - 1));
+    let iso = localIso(d);
+    if (iso < DATA.dateFrom) iso = DATA.dateFrom;
+    dateFrom = iso; dateTo = DATA.dateTo;
+  }
+  syncDateInputs();
+  render();
 }
 
 function setupDateFilter() {
@@ -1079,6 +1139,8 @@ function setupDateFilter() {
   };
   from.addEventListener('change', changed);
   to.addEventListener('change', changed);
+  document.querySelectorAll('#periodQuick button').forEach(b =>
+    b.onclick = () => setQuick(b.dataset.act));
 }
 
 function updateFilterCount(idxs) {
@@ -1102,7 +1164,7 @@ function legend(d) {
   const shown = d.names.filter((n, i) => tot[i] > 0);
   document.getElementById('legend').innerHTML = shown.length < 2 ? '' :
     d.names.map((n, i) => tot[i] > 0
-      ? `<li><span class="swatch" style="background:${seriesColorAt(i)}"></span>${escapeHtml(valueLabel(dim, n))}</li>` : '').join('');
+      ? `<li><span class="swatch" style="background:${seriesColorAt(i)}"></span>${escapeHtml(n)}</li>` : '').join('');
 }
 
 // Значение линии среднего: HOUR — готовый метрик из m.metrics[unit]; DAY/WEEK —
@@ -1127,15 +1189,15 @@ function avgLineY(bucketSize, m, series, hours, offset, mode, sessPerBucket) {
 }
 
 function chart(d, m, ctx) {
-  const allHours = ctx.hours;
+  const allHours = ctx.hours;               // почасовая сетка АКТИВНОГО диапазона
   const bucketSize = resolveBucketSize(allHours.length);
   const offset = bucketOffset(allHours, bucketSize);
   const b = bucketize(allHours, d.grid[unit], m.byHour[unit], bucketSize, offset);
   // hours ниже — забакеченный массив (длина = число бакетов), для итерации баров/тиков.
-  // DATA.hours — исходный почасовой; их не путать, bucketLabel ниже намеренно берёт
-  // именно DATA.hours (см. её комментарий).
+  // allHours — исходный почасовой диапазона; их не путать, bucketLabel ниже берёт
+  // именно allHours (см. её комментарий).
   const { hours, grid, series } = b;
-  // тултип берёт агрегированные по бакету данные отсюда, а не из DATA.hours напрямую;
+  // тултип берёт агрегированные по бакету данные отсюда, а не из allHours напрямую;
   // altUnit нужен для второй строки тултипа («в токенах»/«в деньгах»). Для alt — только
   // сумма, полный grid не нужен, поэтому bucketizeSeries вместо bucketize (не тратим
   // O(hours*S) на agregацию неиспользуемой разбивки по сериям).
@@ -1157,16 +1219,8 @@ function chart(d, m, ctx) {
     : grid;
   const dispAlt = sessPerBucket
     ? altSeries.map((v, bi) => sessPerBucket[bi] > 0 ? v / sessPerBucket[bi] : 0) : altSeries;
-  const avgY = avgLineY(bucketSize, m, series, allHours, offset, avgMode, sessPerBucket);
-  const avgLabel = avgMode === 'session'
-    ? `среднее на сессию за ${BUCKET_UNIT_LABEL[bucketSize]}`
-    : `среднее за ${BUCKET_UNIT_LABEL[bucketSize]}`;
-  const avgText = `${avgLabel} · ${compact(avgY)}`;
-  const tw = avgText.length * 5.9 + 10;
-  curBucket = {
-    hours, allHours, grid: dispGrid, series: dispSeries, altSeries: dispAlt,
-    names: d.names, bucketSize, offset,
-  };
+  curBucket = { hours, allHours, grid: dispGrid, series: dispSeries, altSeries: dispAlt,
+    names: d.names, bucketSize, offset };
   const L = 62, R = 44, T = 12, B = 46, H = 300;   // R с запасом под последнюю подпись оси
 
   // Ширина столбика — от реальной ширины контейнера, а не от фиксированных
@@ -1178,11 +1232,26 @@ function chart(d, m, ctx) {
   const wrapWidth = document.querySelector('.chart-wrap').clientWidth || 900;
   const avail = Math.max(wrapWidth - L - R, 100);
   const minBw = hours.length > 400 ? 2 : hours.length > 160 ? 3 : 4;
+  // Среднее считаем ДО геометрии: подпись avgText задаёт минимальную ширину
+  // компактного графика (мало бакетов), иначе она вылезет за viewBox.
+  const avgY = avgLineY(bucketSize, m, series, allHours, offset, avgMode, sessPerBucket);
+  const avgLabel = avgMode === 'session'
+    ? `среднее на сессию за ${BUCKET_UNIT_LABEL[bucketSize]}`
+    : `среднее за ${BUCKET_UNIT_LABEL[bucketSize]}`;
+  const avgText = `${avgLabel} · ${compact(avgY)}`;
+  const tw = avgText.length * 5.9 + 10;
   // Для малого числа бакетов график остаётся компактным, но каждый бакет получает
-  // отдельный слот; SVG центрируется CSS-ом. Минимальная внутренняя ширина также
-  // учитывает подпись среднего, поэтому она не может выйти за viewBox.
+  // отдельный слот; SVG центрируется CSS-ом (margin-inline:auto). Минимальная
+  // внутренняя ширина учитывает подпись среднего.
+  // Независимая переменная — шаг на бакет (step), а не bw и gap по отдельности:
+  // так gap выводится из шага одной формулой, без взаимозависимого подбора.
+  // bw кламплен потолком 20 (32 в компактном режиме) — при большом step
+  // фактическая bw+gap может оказаться меньше step, и W тогда меньше avail —
+  // это ожидаемо, не переполнение.
   const compactBuckets = hours.length <= 12;
-  const minInner = compactBuckets ? Math.max(hours.length * 78, tw + 4) : hours.length * (minBw + 1);
+  const minInner = compactBuckets
+    ? Math.max(hours.length * 78, tw + 4)
+    : hours.length * (minBw + 1);
   const innerW = compactBuckets ? minInner : Math.max(avail, minInner);
   const step = innerW / Math.max(hours.length, 1);
   const gap = step - minBw > 6 ? 2 : 1;
@@ -1225,7 +1294,7 @@ function chart(d, m, ctx) {
   // грануляции, чтобы дни читались визуально. Рисуются ПОСЛЕ столбиков (поверх них):
   // иначе непрозрачный столбик часа "00" (граница суток лежит на его левом крае)
   // закрашивал бы линию, и разделитель был бы виден только при пустом полуночном
-  // бакете. hours при HOUR — исходный почасовой массив DATA.hours; новый день
+  // бакете. hours при HOUR — исходный почасовой массив allHours; новый день
   // начинается с часа "00". hi > 0: если данные начинаются ровно в полночь, линия
   // на левой рамке области не нужна.
   if (bucketSize === HOUR) {
@@ -1255,11 +1324,8 @@ function chart(d, m, ctx) {
   // размерности, что и столбики), а не пересчитываем avgActive обратно в часы —
   // средний размер активного бакета (последний может быть неполным) не совпадает
   // с bucketSize, так что домножение на bucketSize было бы неточным.
-  // hours — забакеченный массив (длина = число бакетов), а знаменатель сессии
-  // (sessionsPerBucket) — сырой почасовой (длина H), поэтому в avgLineY идёт
-  // DATA.hours, как и в altSeries выше; иначе bucketizeSeries считал бы границы
-  // по длине бакетов и индексировал бы сырой массив неверно. sessPerBucket уже
-  // посчитан выше (один проход) и передаётся готовым.
+  // avgY/avgText/tw посчитаны выше, до геометрии (там же объяснение, почему в
+  // avgLineY идёт allHours, а не забакеченные hours); здесь только координаты.
   const ya = y(avgY);
   const tx = Math.max(W - R - tw, L + 2);
   s += `<line class="avgline" x1="${L}" x2="${W - R}" y1="${ya}" y2="${ya}"/>` +
@@ -1315,7 +1381,7 @@ function pie(d) {
     .sort((a, b) => b[1] - a[1])
     .map(([n, v, i]) =>
       `<li><span class="swatch" style="background:${seriesColorAt(i)}"></span>` +
-      `<span class="name">${escapeHtml(valueLabel(dim, n))}</span>` +
+      `<span class="name">${escapeHtml(n)}</span>` +
       `<span class="pct">${total ? (v / total * 100).toFixed(1).replace('.', ',') : '0,0'}%</span></li>`)
     .join('');
 }
@@ -1381,7 +1447,7 @@ function table(d, m) {
     compHeaders + (showRates ? '<th>Ставка $/Mtok</th>' : '') +
     `</tr></thead><tbody>` +
     rows.map(([n, v, o, i]) =>
-      `<tr><td><span class="name-cell"><span class="swatch" style="background:${seriesColorAt(i)}"></span>${escapeHtml(valueLabel(dim, n))}</span></td>` +
+      `<tr><td><span class="name-cell"><span class="swatch" style="background:${seriesColorAt(i)}"></span>${escapeHtml(n)}</span></td>` +
       `<td>${exact(v)}</td>` +
       `<td>${total ? (v / total * 100).toFixed(1).replace('.', ',') : '0,0'}%</td>` +
       `<td>${exact(v / denom)}</td><td>${fmtOther(o)}</td>` +
@@ -1410,7 +1476,7 @@ document.getElementById('chart').addEventListener('mousemove', e => {
     `<div class="row" style="opacity:.65"><span>${isCost() ? 'токенов' : 'стоимость'}</span>` +
     `<span>${isCost() ? compactTok(alt) : money2(alt)}</span></div>` +
     cells.map(([n, v, i]) =>
-      `<div class="row"><span><span class="swatch" style="display:inline-block;background:${seriesColorAt(i)}"></span> ${escapeHtml(valueLabel(dim, n))}</span>` +
+      `<div class="row"><span><span class="swatch" style="display:inline-block;background:${seriesColorAt(i)}"></span> ${escapeHtml(n)}</span>` +
       `<span>${exact(v)}</span></div>`).join('');
   tip.style.opacity = 1;
   const r = tip.getBoundingClientRect();
@@ -1418,6 +1484,10 @@ document.getElementById('chart').addEventListener('mousemove', e => {
   tip.style.top = Math.max(e.clientY - r.height - 12, 8) + 'px';
 });
 document.getElementById('chart').addEventListener('mouseleave', () => tip.style.opacity = 0);
+
+// Подпись источников — по фактически собранным инструментам, а не константой:
+// иначе при --tool codex подзаголовок врал бы про Claude и opencode.
+const TOOL_LABEL = { claude: 'Claude Code', codex: 'Codex', opencode: 'opencode', kimi: 'Kimi Code', devin: 'Devin CLI', zcode: 'ZCode', dsh: 'DeepSeek Harness', qwen: 'Qwen Code', antigravity: 'Antigravity' };
 
 function render() {
   document.querySelectorAll('#controls button[data-dim]').forEach(b =>
@@ -1433,8 +1503,11 @@ function render() {
 
   tiles(m); legend(d); chart(d, m, ctx); pie(d); table(d, m);
   updateFilterCount(idxs);
+  // Подзаголовок показывает АКТИВНЫЙ период: при смене диапазона он обязан
+  // переписываться, иначе подписи тайлов расходятся с шапкой.
   document.getElementById('subtitle').textContent =
-    `${dateFrom} — ${dateTo} · локальное время · источники: ${DATA.sources.join(', ')}`;
+    `${dateFrom} — ${dateTo} · локальное время · источники: ` +
+    DATA.raw.tools.map(t => TOOL_LABEL[t] || t).join(', ');
   document.getElementById('foot').textContent = d.otherCount
     ? `«Прочее» объединяет ещё ${d.otherCount} значений измерения «${dimLabel(dim)}».` : '';
 }
@@ -1463,7 +1536,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Почасовой дашборд расхода токенов")
     ap.add_argument("--since", help="дата начала, YYYY-MM-DD или YYYYMMDD")
     ap.add_argument("--until", help="дата конца, включительно")
-    ap.add_argument("--tool", choices=list(TOOLS), action="append")
+    ap.add_argument("--tool", choices=list(DEFAULT_TOOLS), action="append")
     ap.add_argument("--out", default="dashboard.html", help="куда сохранить HTML")
     ap.add_argument("--open", action="store_true", help="открыть в браузере")
     args = ap.parse_args()
@@ -1471,14 +1544,11 @@ def main() -> None:
     rows = collect(
         since=normalize_date(args.since),
         until=normalize_date(args.until),
-        tools=args.tool or TOOLS,
+        tools=args.tool or DEFAULT_TOOLS,
     )
     if not rows:
         print("За указанный период записей не найдено — дашборд не создан.")
-        print(
-            "Проверьте --since/--until или наличие логов в ~/.claude/projects, "
-            "~/.codex/sessions и ~/.zcode/cli/db/db.sqlite."
-        )
+        print("Проверьте --since/--until или наличие логов в ~/.claude/projects и ~/.codex/sessions.")
         raise SystemExit(1)
 
     rates = load_rates()
@@ -1510,8 +1580,6 @@ def main() -> None:
             f"без прайсинга: {payload['unpriced']['tokens']:,} токенов "
             f"({', '.join(payload['unpriced']['models'])})"
         )
-    if payload["zcodeErrors"]:
-        print(f"⚠ данные ZCode неполны: {len(payload['zcodeErrors'])} ошибка(и) чтения базы")
     if args.open:
         webbrowser.open(out.as_uri())
 

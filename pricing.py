@@ -29,6 +29,11 @@ pricing.py — ставки моделей в долларах за токен.
 Модель, для которой ставку получить не удалось, НЕ считается бесплатной: её расход
 попадает в отдельный счётчик «без прайсинга», который дашборд показывает явно.
 
+Отдельный случай — ступенчатые тарифы Qwen (QWEN_TARIFFS): цена зависит от размера
+ОДНОГО запроса, поэтому стоимость записи берётся не по одной ставке на модель, а
+через rate_for(model, prompt_tokens). Цены — прайс Model Studio в юанях по
+зафиксированному курсу (CNY_PER_USD), как и рублёвые прайсы шлюзов.
+
 Обновление кэша:
     ./pricing.py --refresh          # перечитать LiteLLM и переподогнать из ccusage
     ./pricing.py --show             # показать текущие ставки
@@ -38,7 +43,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -62,7 +67,22 @@ LITELLM_KEYS = (
 )
 # Префиксы провайдеров: LiteLLM хранит часть моделей как "zai/glm-4.7".
 # Порядок важен — берём первое совпадение, поэтому сначала точное имя.
-PREFIXES = ("", "anthropic/", "openai/", "chatgpt/", "zai/", "deepseek/")
+# Хвостовые префиксы (moonshot/, xiaomi_mimo/, meta/, openrouter/tencent/) добавлены
+# под модели opencode: в LiteLLM они лежат только под провайдером, а голого имени
+# нет. Дописывать их в конец безопасно — они не перекрывают уже находимые ставки.
+PREFIXES = (
+    "",
+    "anthropic/",
+    "openai/",
+    "chatgpt/",
+    "zai/",
+    "deepseek/",
+    "moonshot/",          # kimi-k3
+    "xiaomi_mimo/",       # mimo-v2.6-pro
+    "meta/",              # muse-spark-1.3-contributor
+    "openrouter/tencent/",  # hy4-preview
+    "gemini/",            # Antigravity: gemini-4-neon, gemini-4-hydrogen
+)
 
 # Модели этих семейств подгонять из ccusage нельзя (см. док-строку модуля)
 NO_FIT = ("claude-", "anthropic/")
@@ -83,6 +103,8 @@ ALIASES = {
     "deepseek-v4-flash:cloud": "deepseek-v4-flash",
     "deepseek-v4-flash:0731-cloud": "deepseek-v4-flash",
     "deepseek-v4-flash:0731": "deepseek-v4-flash",
+    # qwen4-max-preview — превью-снимок того же Qwen4-Max (прайс провайдера один).
+    "qwen4-max-preview": "qwen4-max",
 }
 
 
@@ -178,15 +200,15 @@ def run_ccusage(tool: str, since: str, until: str, extra_args: tuple = ()) -> di
     ccusage <tool> daily --json. Возвращает None, если инструмент недоступен.
 
     Если ccusage не установлен глобально, пробуем bunx — так его обычно и держат.
-    CCUSAGE_BIN указывает на конкретный бинарь: команду zcode понимает пока лишь
-    сборка из форка, в опубликованной версии её ещё нет.
+
+    Имя резолвим через shutil.which: на Windows npm кладёт в PATH шим ccusage.CMD,
+    а subprocess.run по голому имени его не находит (WinError 2) и молча падает.
     """
-    binary = os.environ.get("CCUSAGE_BIN") or "ccusage"
-    cmd = [binary, tool, "daily", "--json", "--since", since, "--until", until, *extra_args]
+    cmd = [shutil.which("ccusage") or "ccusage", tool, "daily", "--json", "--since", since, "--until", until, *extra_args]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=600)
     except FileNotFoundError:
-        cmd[0:1] = ["bunx", "ccusage@latest"]
+        cmd[0:1] = [shutil.which("bunx") or "bunx", "ccusage@latest"]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=900)
         except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -216,16 +238,123 @@ def run_ccusage(tool: str, since: str, until: str, extra_args: tuple = ()) -> di
 # --------------------------------------------------------------------------- #
 
 
+# Курс для рублёвых прайсов провайдеров: дашборд считает в долларах, а курс ЦБ
+# плавает, поэтому он зафиксирован — иначе суммы «поедут» от одного пересчёта к
+# другому (84.34 ₽/$ на 26.09.2026).
+RUB_PER_USD = 84.34
+
+
+def _rub(inp: float, out: float, cc: float, cr: float) -> Rates:
+    """Рублёвый прайс провайдера (₽ за 1M токенов) -> ставки в $/токен."""
+    return Rates(
+        tuple(v / RUB_PER_USD / 1e6 for v in (inp, out, cc, cr)),
+        source="fallback:rub",
+    )
+
+
+# Курс для юаневых прайсов Alibaba Model Studio: по той же причине, что и
+# рублёвый — сумма не должна «поехать» от пересчёта (7.20 ¥/$ на 01.12.2026).
+CNY_PER_USD = 7.2
+
+
+def _cny(inp: float, out: float, source: str = "fallback:cny") -> Rates:
+    """Прайс Model Studio (¥ за 1M токенов) -> ставки в $/токен.
+
+    Кэш — по официальному правилу百炼: попадание в кэш стоит 10% входной цены,
+    создание явного кэша — 125%. Qwen Code пишет только cache_read (попадание),
+    создание кэша он не сообщает, поэтому cache_write = 0 в его записях.
+    """
+    rate = inp / CNY_PER_USD / 1e6
+    return Rates(
+        (rate, out / CNY_PER_USD / 1e6, rate * 1.25, rate * 0.10),
+        source=source,
+    )
+
+
+# Ступенчатые тарифы Model Studio: цена зависит от размера ОДНОГО запроса, а не
+# от модели целиком. Ключ — модель, значение — [(потолок входа, ¥in, ¥out), ...];
+# None — последняя ступень без потолка. Именно поэтому стоимость записи считается
+# через rate_for(prompt_tokens), а не по одной ставке на модель.
+# Источник — прайс-лист Model Studio (Beijing, ¥ за 1M токенов, 01.12.2026):
+#   qwen3.5-plus  128K: 0.8/4.8   256K: 2/12   1M: 4/24
+#   qwen3.6-plus  256K: 2/12      1M: 8/48
+#   qwen3.7-plus  256K: 2/8       1M: 6/24
+QWEN_TARIFFS = {
+    "qwen3.5-plus": ((128_000, 0.8, 4.8), (256_000, 2.0, 12.0), (None, 4.0, 24.0)),
+    "qwen3.6-plus": ((256_000, 2.0, 12.0), (None, 8.0, 48.0)),
+    "qwen3.7-plus": ((256_000, 2.0, 8.0), (None, 6.0, 24.0)),
+}
+
+
+def rate_for(model: str, prompt_tokens: int, table: dict[str, Rates] | None = None) -> Rates | None:
+    """Ставка для одной записи: у ступенчатых тарифов — по размеру запроса.
+
+    prompt_tokens — ВЕСЬ вход запроса (input + попадания в кэш): лестница в
+    прайсе считается по «单次请求的输入Token总量», то есть включая закэшированное.
+    """
+    tiers = QWEN_TARIFFS.get(model)
+    if tiers:
+        for i, (limit, inp, out) in enumerate(tiers):
+            if limit is None or prompt_tokens <= limit:
+                return _tier_rate(model, i, inp, out)
+    return (table or {}).get(model)
+
+
+_TIER_CACHE: dict[tuple[str, int], Rates] = {}
+
+
+def _tier_rate(model: str, tier: int, inp: float, out: float) -> Rates:
+    """Тариф ступени (кэшируется: записи считаются десятками тысяч раз)."""
+    key = (model, tier)
+    rate = _TIER_CACHE.get(key)
+    if rate is None:
+        rate = _TIER_CACHE[key] = _cny(inp, out)
+    return rate
+
+
 # Цены для моделей, которых нет в LiteLLM под именами из PREFIXES (или есть,
 # но без ценовых полей). Ключ — каноническое имя (из ALIASES). Значения —
-# $/токен, 4 компонента: (input, output, cache_create, cache_read). Цифры взяты
-# из LiteLLM (cloudflare/@cf/zai-org/glm-5.2: input 1.4e-6, output 4.4e-6,
-# cache_read 2.6e-7) и из прайс-листа OpenAI (gpt-5.3-codex-spark: input 1.75e-6,
-# output 1.4e-5, cache_read 1.75e-7 — та же ставка, что у gpt-5.3-codex).
+# $/токен, 4 компонента: (input, output, cache_create, cache_read).
+#   - gpt-5.3-codex-spark и codex-auto-review — ставка gpt-5.3-codex из прайс-листа
+#     OpenAI; kimi-k2.8-preview — прайс-лист провайдера, cache-write бесплатен.
+#     Это та самая модель, которую план Kimi зовёт `kimi-for-coding`
+#     (в config.toml CLI: display_name = "K2.8 Preview"), а Kimi Desktop —
+#     `k2d8-preview`; все три имени сводятся в parse.KIMI_MODELS;
+#   - glm-5.2 — сниженная цена провайдера, но она сейчас НЕ применяется: LiteLLM
+#     находит zai/glm-5.2 (1.4e-6/4.4e-6/2.6e-7) раньше фоллбэка. Запись оставлена
+#     на случай, если прайс-лист LiteLLM уберут;
+#   - deepseek-v4.1-flash — рублёвый прайс шлюзов routerai/aigw (вход 4.22 ₽,
+#     выход 34 ₽, чтение кэша 0.12 ₽ за 1M, записи кэша в прайсе нет);
+#   - qwen3.8-max/flash — ставки dashscope, но у max в LiteLLM нет цены записи
+#     кэша, а opencode её тарифицирует (проверено на его поле cost).
 FALLBACK = {
-    "glm-5.2": Rates((1.4e-6, 4.4e-6, 0.0, 2.6e-7), source="fallback"),
+    "glm-5.2": Rates((4.9e-7, 1.54e-6, 0.0, 9.1e-8), source="fallback"),
     "gpt-5.3-codex-spark": Rates((1.75e-6, 1.4e-5, 0.0, 1.75e-7), source="fallback"),
+    "codex-auto-review": Rates((1.75e-6, 1.4e-5, 0.0, 1.75e-7), source="fallback"),
+    "kimi-k2.8-preview": Rates((6.562e-7, 3.3e-6, 0.0, 1.8e-7), source="fallback"),
+    "deepseek-v4.1-flash": _rub(4.22, 34.0, 0.0, 0.12),
+    "qwen3.8-max": Rates((2.0e-6, 6.0e-6, 2.5e-6, 2.5e-7), source="fallback"),
+    "qwen3.8-flash": Rates((1.5e-7, 4.7e-7, 2.0e-7, 1.6e-8), source="fallback"),
+    # Прайс Qwen4-Max (страница Pricing провайдера, за Mtok): in 1.50 / out 4.50 /
+    # implicit cache read 0.075 / запись кэша 5m 1.875, 1h 3.00.
+    # qwen4-max-preview сводится сюда через ALIASES.
+    "qwen4-max": Rates((1.5e-6, 4.5e-6, 1.875e-6, 7.5e-8), 3.0e-6, source="fallback"),
+    # Прайс OpenCode Go (https://opencode.ai/v2/docs/console/go), за Mtok:
+    # in $4.00 / out $20.00 / cache read $0.20, записи кэша в прайсе нет.
+    # Именно contributor-вариант: в LiteLLM есть только gemini-4-argon по
+    # $2/$10 (другая модель, не смешиваем).
+    "gemini-4-argon-contributor": Rates((4.0e-6, 2.0e-5, 0.0, 2.0e-7), source="fallback"),
 }
+
+# Qwen Code (инструмент, а не модель): ставки — прайс Model Studio в юанях.
+# В таблицу кладётся ПЕРВАЯ ступень (её видно в --show и в столбце «Ставка»),
+# остальные ступени берёт rate_for по размеру запроса. qwen3.5/3.6/3.7-plus в
+# LiteLLM есть только под dashscope/ и без ценовых полей, поэтому FALLBACK.
+FALLBACK.update({m: _cny(t[0][1], t[0][2]) for m, t in QWEN_TARIFFS.items()})
+# `coder-model` — бесплатный OAuth-тариф Qwen Code (та самая квота без плана):
+# публичной цены под этим именем нет, поэтому честный $0 с пометкой «подписка»,
+# а не «без прайсинга» и не догадка о модели под ним.
+FALLBACK["coder-model"] = Rates([0.0] * 4, 0.0, "subscription")
 
 
 # --------------------------------------------------------------------------- #
@@ -350,14 +479,7 @@ def build(
         # отчитался о нулевой стоимости при ненулевых токенах.
         zero_cost = bool(rows) and total_cost == 0
 
-        # ALIASES/FALLBACK/LiteLLM все ключуются в нижнем регистре, а имя модели
-        # в логах — нет (ZCode пишет «GLM-5.2», ставка лежит под «glm-5.2»,
-        # ловушка 13 в CLAUDE.md). RateTable.__missing__ доводит регистр при
-        # ЧТЕНИИ, но это не спасает, если ставка не была СОХРАНЕНА ни под одним
-        # из вариантов регистра — здесь тот же регистронезависимый резолв нужен
-        # и при построении таблицы, иначе модель, встреченная только в «чужом»
-        # регистре, останется без цены.
-        canonical = canonical_name(model.lower())
+        canonical = canonical_name(model)
         # 1. LiteLLM — основной источник, он же приоритетнее нулей от ccusage.
         # Нулевой cost НЕ означает бесплатность: ccusage отдаёт 0, пока не знает
         # цену новой модели. На проверке claude-opus-5 показывал $0, а после
@@ -399,8 +521,8 @@ def build(
 
 
 def save(table: dict[str, Rates]) -> None:
-    # sort_keys: без него setdefault-merge перемешивает порядок, и diff каждого
-    # refresh наполовину состоит из перестановок неизменившихся блоков
+    # sort_keys: иначе merge старых ставок перемешивает порядок ключей, и каждый
+    # refresh даёт diff наполовину из перестановок неизменившихся блоков
     CACHE.write_text(
         json.dumps(
             {m: r.as_dict() for m, r in table.items()},
@@ -412,40 +534,15 @@ def save(table: dict[str, Rates]) -> None:
     )
 
 
-class RateTable(dict):
-    """Таблица ставок, которая сама доводит имя модели до ключа прайса.
-
-    Имя в логах не совпадает с ключом побуквенно: ZCode пишет «GLM-5.2», а
-    ставка лежит под «glm-5.2». Резолв — свойство таблицы, а не обязанность
-    каждого потребителя: обычные `table[model]`, `table.get(model)` и
-    `model in table` уже учитывают регистр и алиасы. Иначе любой, кто напишет
-    привычный `rates.get(model)`, молча получит строку без цены при живой ставке.
-    """
-
-    def __missing__(self, model: str) -> Rates | None:
-        for name in (canonical_name(model), model.lower(), canonical_name(model.lower())):
-            rates = dict.get(self, name)
-            if rates is not None:
-                return rates
-        return None
-
-    def get(self, model, default=None):  # type: ignore[override]
-        rates = self[model]
-        return default if rates is None else rates
-
-    def __contains__(self, model: object) -> bool:
-        return isinstance(model, str) and self[model] is not None
-
-
-def load() -> RateTable:
+def load() -> dict[str, Rates]:
     if not CACHE.exists():
-        return RateTable()
+        return {}
     try:
         raw = json.loads(CACHE.read_text(encoding="utf-8"))
-        return RateTable((m, Rates.from_dict(d)) for m, d in raw.items())
+        return {m: Rates.from_dict(d) for m, d in raw.items()}
     except (ValueError, KeyError, TypeError):
-        # кэш битой формы не должен ронять refresh/report — он же его пересоберёт
-        return RateTable()
+        # битый кэш не должен ронять refresh/report: он же его и пересоберёт
+        return {}
 
 
 def describe(table: dict[str, Rates]) -> None:
@@ -460,6 +557,30 @@ def describe(table: dict[str, Rates]) -> None:
             f"{r.cache_create * 1e6:>8.2f} {r.cache_create_1h * 1e6:>8.2f} "
             f"{r.cache_read * 1e6:>8.2f}  {r.source}"
         )
+
+
+def merge_with_cache(table: dict[str, Rates], old: dict[str, Rates]) -> dict[str, Rates]:
+    """
+    Дополнить свежую таблицу ставками из кэша для моделей, которых в ней нет.
+
+    Refresh — обновление кэша, а не сброс: модель, пропавшая из LiteLLM (так ушёл
+    gpt-6-astra), иначе теряла ставку, и её история молча уезжала в «без
+    прайсинга». Пересчитанные модели важнее прежних, а перенесённые помечаются
+    источником cache:<старый>, чтобы это было видно в --show.
+    """
+    for model, rates in old.items():
+        if model in table:
+            continue
+        table[model] = (
+            rates
+            if rates.source.startswith("cache:")
+            else Rates(
+                (rates.input, rates.output, rates.cache_create, rates.cache_read),
+                rates.cache_create_1h,
+                source=f"cache:{rates.source}",
+            )
+        )
+    return table
 
 
 def main() -> None:
@@ -478,11 +599,7 @@ def main() -> None:
         # цена для неё в LiteLLM есть.
         seen = models_seen(collect())
         table = build(args.since, args.until, extra_models=seen)
-        # Refresh — обновление кэша, а не сброс: модель, выпавшая из LiteLLM
-        # (gpt-6-astra убрали из прайса), теряла старую ставку, и её расход
-        # уезжал в «без прайсинга». Пересчитанные модели перекрываются новыми.
-        for model, rates in load().items():
-            table.setdefault(model, rates)
+        table = merge_with_cache(table, load())
         save(table)
         print(f"\nСохранено {len(table)} моделей в {CACHE.name}\n")
         describe(table)
