@@ -102,8 +102,11 @@ DEVIN_DB_CANDIDATES = (
     HOME / ".local/share/devin/cli/sessions.db",  # Linux
 )
 DEVIN_DB = next((p for p in DEVIN_DB_CANDIDATES if p and p.exists()), DEVIN_DB_CANDIDATES[0])
-# ZCode держит расход не в jsonl, а в SQLite: таблица model_usage.
+# ZCode держит расход не в jsonl, а в SQLite: таблица model_usage. Внутри
+# home-каталога путь к базе фиксирован, а самих домашних каталогов может быть
+# несколько: ZCODE_HOME задаёт их списком через запятую (как в ccusage).
 ZCODE_DB = HOME / ".zcode/cli/db/db.sqlite"
+ZCODE_DB_RELATIVE = "cli/db/db.sqlite"
 # DeepSeek Harness пишет по файлу на сессию, сжатым zstd. Схем две (v3 и v4),
 # и у одной сессии могут оказаться оба файла — дедуп нужен глобальный.
 DSH_ROOT = HOME / ".dsh/sessions"
@@ -125,8 +128,23 @@ DEFAULT_TOOLS = (
     "qwen",
     "antigravity",
 )
+# verify.py берёт список допустимых --tool отсюда (имя из общей ветки); это тот же
+# набор, что DEFAULT_TOOLS, — отдельная константа, чтобы не ломать оба имени.
+TOOLS = DEFAULT_TOOLS
 
 WORKERS = min(8, (os.cpu_count() or 4))
+
+
+def zcode_databases() -> list[Path]:
+    """Существующие базы ZCode. Пусто, если ZCode не установлен."""
+    raw = os.environ.get("ZCODE_HOME", "")
+    # dict.fromkeys — дедуп с сохранением порядка: один и тот же каталог, дважды
+    # названный в ZCODE_HOME, иначе удвоил бы весь расход ZCode.
+    named = dict.fromkeys(p.strip() for p in raw.split(",") if p.strip())
+    homes = [Path(p).expanduser() for p in named] or [HOME / ".zcode"]
+    found = [home / ZCODE_DB_RELATIVE for home in homes]
+    # без ZCODE_HOME опираемся на ZCODE_DB: там же лежит путь по умолчанию
+    return [db for db in (found or [ZCODE_DB]) if db.is_file()]
 
 
 class Row(NamedTuple):
@@ -136,6 +154,7 @@ class Row(NamedTuple):
     date: str  # "YYYY-MM-DD" в локальной TZ
     tool: str  # claude | codex | opencode | kimi | devin | zcode | dsh | qwen | antigravity
     model: str
+    provider: str  # id провайдера из лога либо "unknown"
     agent: str  # main / имя подагента
     project: str  # абсолютный cwd либо "unknown"
     session: str  # каталог сессии (идентичность уникальна в рамках инструмента)
@@ -272,6 +291,9 @@ def parse_claude(path: str) -> list[Row]:
                 date=date,
                 tool="claude",
                 model=msg.get("model") or "unknown",
+                # usage-лог Claude не фиксирует backend: модель Anthropic могли
+                # отдать напрямую, через Bedrock или через шлюз
+                provider="unknown",
                 agent=agent,
                 project=rec.get("cwd") or "unknown",
                 session=session,
@@ -341,6 +363,7 @@ def parse_codex(path: str) -> list[Row]:
     source: object = None
     originator: str | None = None
     model: str | None = None
+    provider = "unknown"
 
     try:
         if path.endswith(".zst"):
@@ -368,6 +391,9 @@ def parse_codex(path: str) -> list[Row]:
                     cwd = p.get("cwd") or "unknown"
                     source = p.get("source")
                     originator = p.get("originator")
+                    # backend Codex: local shell, ollama, облачный провайдер —
+                    # единственное место, где он вообще упомянут в rollout-логе
+                    provider = p.get("model_provider") or "unknown"
                 continue
 
             # ловушка 5: модель только здесь, в session_meta её нет
@@ -424,6 +450,7 @@ def parse_codex(path: str) -> list[Row]:
                     date=date,
                     tool="codex",
                     model=model or "unknown",
+                    provider=provider,
                     agent=_codex_agent(source, originator),
                     project=cwd,
                     session=session,
@@ -496,6 +523,7 @@ _OPENCODE_QUERIES = (
               json_extract(data,'$.tokens.cache.read')  AS cr,
               json_extract(data,'$.tokens.cache.write') AS cw,
               json_extract(data,'$.agent')              AS agent,
+              json_extract(data,'$.providerID')         AS provider,
               json_extract(data,'$.path.cwd')           AS cwd
        FROM message WHERE json_extract(data,'$.role')='assistant'""",
     # opencode2 (2.x): модель объектом, cwd в сообщении не лежит — берём из сессии
@@ -507,6 +535,7 @@ _OPENCODE_QUERIES = (
               json_extract(data,'$.tokens.cache.read')  AS cr,
               json_extract(data,'$.tokens.cache.write') AS cw,
               json_extract(data,'$.agent')              AS agent,
+              json_extract(data,'$.providerID')         AS provider,
               NULL                                      AS cwd
        FROM session_message WHERE type='assistant'""",
 )
@@ -574,6 +603,7 @@ def parse_opencode(path: str = "") -> list[Row]:
                         date=date,
                         tool="opencode",
                         model=opencode_model(rec["model"]),
+                        provider=(rec["provider"] or "unknown").strip(),
                         agent=rec["agent"] or "main",
                         project=rec["cwd"] or dirs.get(rec["session_id"]) or "unknown",
                         session=rec["session_id"] or "unknown",
@@ -697,6 +727,7 @@ def parse_kimi(root: str = "") -> list[Row]:
                         date=date,
                         tool="kimi",
                         model=kimi_model(rec.get("model") or ""),
+                        provider="unknown",
                         agent=agent,
                         project=workdirs.get(session, "unknown"),
                         session=session,
@@ -842,6 +873,7 @@ def parse_devin(path: str = "") -> list[Row]:
                     date=date,
                     tool="devin",
                     model=devin_model(rec["model"]),
+                    provider="unknown",
                     agent="main",
                     project=rec["working_directory"] or "unknown",
                     session=rec["id"],
@@ -885,10 +917,14 @@ def parse_zcode(path: str = "") -> list[Row]:
 
     rows: list[Row] = []
     try:
+        # Старые базы ZCode могли не иметь provider_id. Не теряем весь источник:
+        # такие строки остаются фильтруемыми как «Не указан в логе».
+        columns = {row[1] for row in con.execute("PRAGMA table_info(model_usage)")}
+        provider_col = "m.provider_id" if "provider_id" in columns else "'unknown'"
         for rec in con.execute(
             "SELECT m.started_at, m.session_id, m.model_id, m.agent, m.input_tokens,"
             " m.output_tokens, m.cache_creation_input_tokens, m.cache_read_input_tokens,"
-            " s.directory"
+            f" {provider_col} AS provider_id, s.directory"
             " FROM model_usage m LEFT JOIN session s ON s.id = m.session_id"
         ):
             ts = _local_parts_ms(rec["started_at"])
@@ -908,6 +944,7 @@ def parse_zcode(path: str = "") -> list[Row]:
                     date=date,
                     tool="zcode",
                     model=(rec["model_id"] or "unknown").strip().lower(),
+                    provider=(rec["provider_id"] or "unknown").strip(),
                     agent=rec["agent"] or "main",
                     project=rec["directory"] or "unknown",
                     session=rec["session_id"] or "",
@@ -1051,6 +1088,7 @@ def parse_dsh(root: str = "") -> list[Row]:
                 date=date,
                 tool="dsh",
                 model=model,
+                provider="unknown",
                 agent="main" if depth == 0 else "subagent",
                 project=cwd,
                 session=session,
@@ -1140,6 +1178,7 @@ def parse_qwen(path: str) -> list[Row]:
                 date=date,
                 tool="qwen",
                 model=qwen_model(rec.get("model")),
+                provider="unknown",
                 agent=agent,
                 project=rec.get("cwd") or "unknown",
                 session=rec.get("sessionId") or fallback_session,
@@ -1294,6 +1333,7 @@ def parse_antigravity(root: str = "") -> list[Row]:
                             date=date,
                             tool="antigravity",
                             model=antigravity_model(model),
+                            provider="unknown",
                             agent=agent,
                             project=project,
                             session=cascade,
@@ -1342,8 +1382,6 @@ def collect(
         jobs.append((parse_kimi, [str(r) for r in KIMI_ROOTS]))
     if "devin" in tools:
         jobs.append((parse_devin, [str(DEVIN_DB)]))
-    if "zcode" in tools:
-        jobs.append((parse_zcode, [str(ZCODE_DB)]))
     if "dsh" in tools:
         # один job на весь корень: дедуп по id сообщения обязан быть глобальным,
         # пофайловый не поймает сессию, лежащую в v3- и v4-файлах (ловушка 12)
@@ -1357,6 +1395,13 @@ def collect(
         jobs.append((parse_antigravity, [str(ANTIGRAVITY_BRAIN)]))
 
     rows: list[Row] = []
+    # ZCode мимо пула: это база (иногда несколько, см. ZCODE_HOME), а
+    # sqlite-соединение через ProcessPoolExecutor не переживёт пикла.
+    if "zcode" in tools:
+        for db in zcode_databases():
+            rows.extend(parse_zcode(str(db)))
+    before_pool = len(rows)  # граница, за которой начинается вклад пула
+
     try:
         with ProcessPoolExecutor(max_workers=WORKERS) as pool:
             for fn, files in jobs:
@@ -1367,8 +1412,9 @@ def collect(
     except RuntimeError:
         # collect() вызвали при импорте модуля (вне if __name__ == "__main__"):
         # на spawn-платформах пул стартовать нельзя. Считаем последовательно —
-        # медленнее в разы, но результат идентичен.
-        rows = []
+        # медленнее в разы, но результат идентичен. Пул мог успеть отдать часть
+        # чанков — отбрасываем ровно их, по границе, а не по признаку инструмента.
+        del rows[before_pool:]
         for fn, files in jobs:
             for path in files:
                 rows.extend(fn(path))

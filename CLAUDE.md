@@ -79,12 +79,20 @@ Kimi Code, Devin CLI, ZCode, DeepSeek Harness, Qwen Code и Antigravity.
      в отдельную строку «без прайсинга», а не смешивается с `$0`.
 
 - **`report.py`** — строит JSON-payload (`build_payload`, `build_dimension`)
-  по четырём измерениям (`DIMENSIONS`: tool/model/agent/project) и вшивает его
-  в `TEMPLATE` (строковый HTML/JS; график рисуется inline-SVG, внешних
+  по пяти измерениям (`DIMENSIONS`: tool/model/provider/agent/project) и вшивает
+  его в `TEMPLATE` (строковый HTML/JS; график рисуется inline-SVG, внешних
   зависимостей нет). Серии ограничены `MAX_SERIES` (=
   длина `PALETTE`), остальное схлопывается в «Прочее». **Порядок цветов в
   `PALETTE` менять нельзя** — он подобран для различимости при дальтонизме и
   обеспечивает разделение соседних серий.
+
+  `provider` — технический id из лога (`parse.Row.provider`): Codex берёт его
+  из `session_meta.model_provider`, ZCode — из `model_usage.provider_id`,
+  opencode — из `data.providerID`, остальные источники пишут `unknown`, потому
+  что их лог backend не фиксирует. Подписи (`provider_labels`) читаются только
+  из полей `name` конфигураций (`~/.codex/config.toml`,
+  `~/.zcode/v2/config.json`); секреты, ключи и URL в payload не попадают, а
+  неизвестный id показывается как есть.
 
 - **`verify.py`** — гоняет `ccusage` подпроцессом (`run_ccusage`) и сравнивает
   с результатом `parse.collect()` + `pricing.load()` по каждому компоненту

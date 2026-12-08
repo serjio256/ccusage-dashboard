@@ -20,13 +20,15 @@ validate_palette.js в обеих темах: adjacent CVD ΔE 9.1 light / 8.4 d
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import re
 import webbrowser
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from parse import DEFAULT_TOOLS, Row, collect, normalize_date
+from parse import DEFAULT_TOOLS, HOME, Row, collect, normalize_date, zcode_databases
 from pricing import load as load_rates
 from pricing import rate_for
 from pricing import split_cache_create
@@ -81,9 +83,57 @@ def project_name(path: str) -> str:
 DIMENSIONS = {
     "tool": ("Инструмент", lambda r: r.tool),
     "model": ("Модель", lambda r: r.model),
+    "provider": ("Провайдер", lambda r: r.provider),
     "agent": ("Агент", lambda r: r.agent),
     "project": ("Проект", lambda r: project_name(r.project)),
 }
+
+
+def _codex_provider_names(path: Path) -> dict[str, str]:
+    """Читает имена model_providers из TOML без зависимости от tomllib.
+
+    Проект поддерживает Python 3.9, где tomllib ещё нет. Нужны только заголовок
+    секции и строковое поле name; ключи, URL и прочие настройки не читаются —
+    так секреты и адреса не попадают в payload и в HTML.
+    """
+    try:
+        lines = path.read_text(errors="ignore").splitlines()
+    except OSError:
+        return {}
+    section_re = re.compile(r"^\s*\[model_providers\.(.+)]\s*$")
+    name_re = re.compile(r"^\s*name\s*=\s*(.+?)\s*$")
+    current = None
+    out: dict[str, str] = {}
+    for line in lines:
+        if line.lstrip().startswith("["):
+            match = section_re.match(line)
+            current = match.group(1).strip().strip("\"'") if match else None
+            continue
+        if current and (match := name_re.match(line)):
+            try:
+                value = ast.literal_eval(match.group(1))
+            except (ValueError, SyntaxError):
+                value = None
+            if isinstance(value, str) and value:
+                out[current] = value
+    return out
+
+
+def provider_labels(rows: list[Row]) -> dict[str, str]:
+    """Технический provider id -> безопасная подпись для интерфейса."""
+    labels = {"unknown": "Не указан в логе", "openai": "OpenAI"}
+    labels.update(_codex_provider_names(HOME / ".codex/config.toml"))
+    for db in zcode_databases():
+        config = db.parents[2] / "v2/config.json"
+        try:
+            providers = (json.loads(config.read_text()) or {}).get("provider") or {}
+        except (OSError, ValueError, TypeError):
+            continue
+        for provider_id, data in providers.items():
+            name = data.get("name") if isinstance(data, dict) else None
+            if isinstance(name, str) and name:
+                labels[provider_id] = name
+    return {provider: labels.get(provider, provider) for provider in sorted({r.provider for r in rows})}
 
 
 def hour_range(first: str, last: str) -> list[str]:
@@ -117,9 +167,7 @@ def build_raw(rows: list[Row], hours: list[str], components_of) -> dict:
     """
     dim_values = {dim: sorted({key(r) for r in rows}) for dim, (_, key) in DIMENSIONS.items()}
     dim_idx = {dim: {v: i for i, v in enumerate(vs)} for dim, vs in dim_values.items()}
-    tools, models, agents, projects = (
-        dim_values["tool"], dim_values["model"], dim_values["agent"], dim_values["project"]
-    )
+    dim_order = list(DIMENSIONS)
     # Сессии не входят в DIMENSIONS (это не измерение-фильтр), но нужны в ключе
     # агрегации и как параллельный массив sessionIdx: иначе на клиенте нельзя
     # считать уникальные сессии в час. Ключ — пара (tool, session): имя каталога
@@ -150,33 +198,27 @@ def build_raw(rows: list[Row], hours: list[str], components_of) -> dict:
 
     # Параллельные плоские массивы вместо списка кортежей на запись — компактнее
     # в JSON и тривиально разбираются в JS.
-    h_a, s_a, t_a, m_a, a_a, p_a = [], [], [], [], [], []
+    h_a, s_a = [], []
+    dim_arrs = {dim: [] for dim in dim_order}
     record_counts = []
     tok_arrs = {k: [] for k in COMPONENT_KEYS}
     cost_arrs = {k: [] for k in COMPONENT_KEYS}
-    for (h, s, t, m, a, p), (tok_comp, cost_comp, count) in cells.items():
+    for key, (tok_comp, cost_comp, count) in cells.items():
+        h, s, *dim_cells = key
         h_a.append(h)
         s_a.append(s)
-        t_a.append(t)
-        m_a.append(m)
-        a_a.append(a)
-        p_a.append(p)
+        for dim, value in zip(dim_order, dim_cells):
+            dim_arrs[dim].append(value)
         record_counts.append(count)
         for k, tok_v, cost_v in zip(COMPONENT_KEYS, tok_comp, cost_comp):
             tok_arrs[k].append(tok_v)
             cost_arrs[k].append(round(cost_v, 6))
 
     return {
-        "tools": tools,
-        "models": models,
-        "agents": agents,
-        "projects": projects,
+        **{f"{dim}s": dim_values[dim] for dim in dim_order},
         "hourIdx": h_a,
         "sessionIdx": s_a,
-        "toolIdx": t_a,
-        "modelIdx": m_a,
-        "agentIdx": a_a,
-        "projectIdx": p_a,
+        **{f"{dim}Idx": dim_arrs[dim] for dim in dim_order},
         "recordCounts": record_counts,
         **tok_arrs,
         **{cost_key(k): v for k, v in cost_arrs.items()},
@@ -233,6 +275,7 @@ def build_payload(rows: list[Row], rates: dict) -> dict:
         "hasQwen": any(r.tool == "qwen" for r in rows),
         "hasAntigravity": any(r.tool == "antigravity" for r in rows),
         "dimLabels": {dim: label for dim, (label, _) in DIMENSIONS.items()},
+        "providerLabels": provider_labels(rows),
         "palette": PALETTE,
         "otherColor": OTHER_COLOR,
         # Ставки по компонентам для показа в таблице (Rates.as_dict — те же поля).
@@ -287,13 +330,32 @@ TEMPLATE = """<!doctype html>
   .tile-label { color: var(--muted); font-size: 12px; margin-bottom: 3px; }
   .tile-value { font-size: 26px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
   .tile-note { color: var(--muted); font-size: 12px; margin-top: 2px; }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 18px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center; margin-bottom: 18px; }
+  /* Семейство кнопок — одна группа: подпись + ряд кнопок держатся вместе и не
+     разъезжаются при переносе строк (иначе «Грануляция:» отрывается от своих
+     кнопок и читается как подпись к соседней группе). */
+  .control-group { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; white-space: nowrap; }
+  .control-label { color: var(--muted); font-size: 12px; flex: none; }
+  .control-buttons { display: flex; align-items: center; gap: 6px; }
+  .controls button { padding-inline: 8px; }
   button {
     font: inherit; font-size: 13px; padding: 6px 13px; cursor: pointer;
     background: var(--surface); color: var(--ink-2);
     border: 1px solid var(--axis); border-radius: 999px;
   }
   button[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  /* У «Разбивки» кнопок больше всех (шесть), поэтому она первая уходит на свою
+     строку целиком, а не переносится по одной кнопке. */
+  @media (max-width: 900px) {
+    .control-group--dimension {
+      flex: 1 1 100%; min-width: 0; align-items: flex-start; white-space: normal;
+    }
+    .control-group--dimension .control-buttons { flex-wrap: wrap; }
+  }
+  @media (max-width: 600px) {
+    .control-group { flex-basis: 100%; white-space: normal; }
+    .control-buttons { flex-wrap: wrap; }
+  }
   .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 16px; padding: 0; list-style: none; }
   .legend li { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-2); }
   .swatch { width: 11px; height: 11px; border-radius: 3px; flex: none; }
@@ -596,8 +658,8 @@ let dim = 'tool';                        // tool | model | agent | project | com
 let unit = 'cost';                       // cost | tokens
 let bucketSizeMode = 'auto';             // 'auto' | 'hour' | 'day' | 'week' — ключ кнопки грануляции, как dim/unit
 let avgMode = 'hour';                    // 'hour' | 'session' — знаменатель линии среднего на графике
-const FILTER_DIMS = ['tool', 'model', 'agent', 'project'];
-const filters = { tool: new Set(), model: new Set(), agent: new Set(), project: new Set(), components: new Set() };
+const FILTER_DIMS = ['tool', 'model', 'provider', 'agent', 'project'];
+const filters = { tool: new Set(), model: new Set(), provider: new Set(), agent: new Set(), project: new Set(), components: new Set() };
 let dateFrom = DATA.dateFrom, dateTo = DATA.dateTo;
 
 // Активный диапазон — полуинтервал абсолютных индексов [start, end) и его
@@ -742,7 +804,11 @@ function aggregateByDim(idxs, groupDim, ctx) {
   const MAX_SERIES = DATA.palette.length;
   const top = ordered.slice(0, MAX_SERIES);
   const hasOther = ordered.length > MAX_SERIES;
-  const outNames = hasOther ? [...top, 'Прочее'] : top;
+  // Провайдер приходит техническим id (openai, builtin:zai-coding-plan) — в
+  // подписях серий показываем человеческое имя из providerLabels, а в фильтрах
+  // значение-идентификатор остаётся тем же, поэтому подпись маппится только на вывод.
+  const seriesLabel = n => groupDim === 'provider' ? (DATA.providerLabels[n] || n) : n;
+  const outNames = (hasOther ? [...top, 'Прочее'] : top).map(seriesLabel);
   const index = new Map(top.map((n, i) => [n, i]));
   const otherI = hasOther ? top.length : null;
 
@@ -903,22 +969,29 @@ function tiles(m) {
 
 function controls() {
   document.getElementById('controls').innerHTML =
-    '<span style="color:var(--muted);font-size:12px">Разбивка:</span>' +
+    '<div class="control-group control-group--dimension">' +
+    '<span class="control-label">Разбивка:</span><span class="control-buttons">' +
     Object.entries(DATA.dimLabels).map(([k, label]) =>
       `<button data-dim="${k}" aria-pressed="${k === dim}">${label}</button>`).join('') +
     `<button data-dim="components" aria-pressed="${dim === 'components'}">${COMP_DIM_LABEL}</button>` +
-    '<span style="color:var(--muted);font-size:12px">Грануляция:</span>' +
+    '</span></div>' +
+    '<div class="control-group control-group--bucket">' +
+    '<span class="control-label">Грануляция:</span><span class="control-buttons">' +
     `<button data-bucket="auto" aria-pressed="${bucketSizeMode === 'auto'}">Авто</button>` +
     `<button data-bucket="hour" aria-pressed="${bucketSizeMode === 'hour'}">Час</button>` +
     `<button data-bucket="day" aria-pressed="${bucketSizeMode === 'day'}">День</button>` +
     `<button data-bucket="week" aria-pressed="${bucketSizeMode === 'week'}">Неделя</button>` +
-    '<span style="flex:1"></span>' +
-    '<span style="color:var(--muted);font-size:12px">Единицы:</span>' +
+    '</span></div>' +
+    '<div class="control-group control-group--unit">' +
+    '<span class="control-label">Единицы:</span><span class="control-buttons">' +
     `<button data-unit="cost" aria-pressed="${unit === 'cost'}">$</button>` +
     `<button data-unit="tokens" aria-pressed="${unit === 'tokens'}">токены</button>` +
-    '<span style="color:var(--muted);font-size:12px">Среднее:</span>' +
+    '</span></div>' +
+    '<div class="control-group control-group--average">' +
+    '<span class="control-label">Среднее:</span><span class="control-buttons">' +
     `<button data-avg="hour" aria-pressed="${avgMode === 'hour'}">активный час</button>` +
-    `<button data-avg="session" aria-pressed="${avgMode === 'session'}">сессия</button>`;
+    `<button data-avg="session" aria-pressed="${avgMode === 'session'}">сессия</button>` +
+    '</span></div>';
   document.querySelectorAll('#controls button[data-dim]').forEach(b =>
     b.onclick = () => { dim = b.dataset.dim; render(); });
   document.querySelectorAll('#controls button[data-unit]').forEach(b =>
@@ -960,9 +1033,10 @@ function renderFilterGroups() {
   // опции задаём явно: чекбокс = компонент, ячейка проходит, если он в ней ненулевой.
   const compGroup = renderFilterGroup('components', COMP_DIM_LABEL, COMP_KEYS, COMP_LABELS);
 
+  const dimLabelOf = k => v => k === 'provider' ? (DATA.providerLabels[v] || v) : v;
   document.getElementById('filterGroups').innerHTML =
     FILTER_DIMS.map(k =>
-      renderFilterGroup(k, DATA.dimLabels[k], DATA.raw[k + 's'], DATA.raw[k + 's'])
+      renderFilterGroup(k, DATA.dimLabels[k], DATA.raw[k + 's'], DATA.raw[k + 's'].map(dimLabelOf(k)))
     ).join('') + compGroup;
 
   const groups = document.getElementById('filterGroups');
